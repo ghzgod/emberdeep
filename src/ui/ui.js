@@ -889,7 +889,7 @@ export class UI {
   }
 
   // Tear down just the hero (per-preview cloned materials and the tinted skin
-  // CanvasTexture). Geometry is SHARED with the preloaded game models
+  // texture). Geometry is SHARED with the preloaded game models
   // (skeletonClone reuses it), so it is never disposed here.
   _disposePreviewHero() {
     const P = this._csPrev;
@@ -897,7 +897,7 @@ export class UI {
     P.turntable.remove(P.hero.mesh);
     P.hero.mesh.traverse((o) => {
       if (o.isMesh && o.material) {
-        if (o.material.map && o.material.map.isCanvasTexture) o.material.map.dispose();
+        if (o.material.map && (o.material.map.isCanvasTexture || o.material.map.userData.tinted)) o.material.map.dispose();
         o.material.dispose();
       }
     });
@@ -3258,7 +3258,7 @@ export class UI {
         // itself throws and leaked every preview teardown.
         const mats = Array.isArray(o.material) ? o.material : [o.material];
         for (const m of mats) {
-          if (m.map && m.map.isCanvasTexture) m.map.dispose();
+          if (m.map && (m.map.isCanvasTexture || m.map.userData.tinted)) m.map.dispose();
           m.dispose();
         }
       }

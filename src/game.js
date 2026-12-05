@@ -132,6 +132,9 @@ export class Game {
     // scene this simple - the reported "laptop heats up just standing there".
     // The integrated GPU renders Emberdeep's low-poly style comfortably.
     this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true, powerPreference: 'low-power' });
+    // Shader error checks block on getProgramInfoLog after every compile (seconds
+    // on a scene change in slow drivers); keep them for development only.
+    this.renderer.debug.checkShaderErrors = import.meta.env.DEV;
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
@@ -208,9 +211,10 @@ export class Game {
     this.scene.add(this.playerLight);
     // Town "sun": a directional light only used during the town day/night cycle
     // (off in the dungeon, which is torch-lit). Driven by updateDayNight().
+    // Switched off by intensity, never by .visible: a hidden light changes the
+    // scene's light count, and that recompiles every lit shader.
     this.sunLight = new THREE.DirectionalLight(0xffe0b0, 0.0);
     this.sunLight.position.set(20, 40, 12);
-    this.sunLight.visible = false;
     this.scene.add(this.sunLight);
     this.torchLights = [];
     // Continuous town clock (seconds). Time-of-day is derived from it so the
@@ -965,6 +969,15 @@ export class Game {
     try {
       const town = generateTown();
       const outside = buildDungeonMeshes(town, themeForFloor(1));
+      // The backdrop is only ever seen through the panes, but its street lamps,
+      // stall lanterns and window glows (11 point lights) lit every surface in
+      // the room too: extra per-pixel cost and a light count unlike the town's,
+      // which recompiled every shader on entry. Its own sun + sky (below) light it.
+      // noLights makes models that load in later drop theirs too (swapInModel).
+      outside.group.userData.noLights = true;
+      const drop = [];
+      outside.group.traverse((o) => { if (o.isPointLight) drop.push(o); });
+      for (const l of drop) l.removeFromParent();
       const t = town.tavern; // 7x5-tile plot on the west side
       const plotCx = (t.x + t.w / 2) * TILE, plotCz = (t.y + t.h / 2) * TILE;
       // Sunk 0.35 below the interior: the town's own ground plane is at y=0,
@@ -1297,7 +1310,6 @@ export class Game {
     this.setTownAtmosphere(true);
 
     this.setupTorchLights(theme);
-    this._prewarmScene(); // fire and forget: parallel compile, load stays synchronous
     this.ui.minimap.setDungeon(this.dungeon);
     this.ui.showFloorBanner(0, 'Embervale — rest, trade, prepare');
     audio.playMusic('tavern'); // town uses the calm tavern theme — no cave water drips
@@ -1305,6 +1317,11 @@ export class Game {
     this.shopCooldown = 1;
     this.requestSave(true);
     this.refreshEnvironmentReflection();
+    // After the reflection bake: prewarming first compiled every program for
+    // the old environment map, then the bake's new map (a different size)
+    // made each material compile again on first use, and anything not drawn
+    // in town (patron rigs) compiled for the first time walking into the inn.
+    this._prewarmScene(); // fire and forget: parallel compile, load stays synchronous
 
     if (net.isHost) this.broadcastWorld();
   }
@@ -3652,10 +3669,9 @@ export class Game {
   // phases so dusk/dawn read as gradual transitions, not switches.
   updateDayNight(dt) {
     if (!this.inTown || this.inTavern || !this.dungeonMeshes) {
-      if (this.sunLight.visible) this.sunLight.visible = false;
+      this.sunLight.intensity = 0;
       return;
     }
-    this.sunLight.visible = true;
     this.townClock += dt;
     const period = Game.DAY_NIGHT_PERIOD;
     // phase 0..1 over one full day+night. day = 0..0.5, night = 0.5..1.
@@ -4007,15 +4023,41 @@ export class Game {
       this.scene.fog = new THREE.Fog(atmo.fog, atmo.near, atmo.far);
     }
 
+    // Always the full pool, even where a scene has fewer torches: the light
+    // count is baked into every lit shader, so a town (many lamps) to tavern
+    // (few candles) trip with different counts recompiled every program on
+    // entry. updateTorches parks the spares at intensity 0.
     const maxLights = { low: 5, medium: 10, high: 18 }[this.settings.quality] || 10;
-    const count = Math.min(maxLights, this.dungeonMeshes.torchPositions.length);
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < maxLights; i++) {
       // warmer, brighter, a touch longer reach so torch-lit rooms glow
       const l = new THREE.PointLight(theme.accent, 16, 11, 1.8);
       this.scene.add(l);
       this.torchLights.push(l);
     }
     this.torchAssignTimer = 0;
+    this._padTownLights(maxLights);
+  }
+
+  // Every lit shader bakes in the scene's light count per type, so the town,
+  // tavern, upstairs and cellar each having a different mix recompiled every
+  // program at each doorway (seconds of stall walking into the inn). Top each
+  // town-side scene up to one shared layout with zero-intensity spares: the
+  // town's own mix (the pool plus its 11 lamps/lanterns and the hero light; the
+  // global sun plus the tavern backdrop's sun; the backdrop's sky light). A
+  // scene already over budget keeps its own counts. Dungeon floors load behind
+  // the loading overlay and are left alone so they pay no extra per-pixel cost.
+  _padTownLights(poolSize) {
+    if (this._lightPad) { this.scene.remove(this._lightPad); this._lightPad = null; }
+    if (!this.inTown) return;
+    const have = { PointLight: 0, DirectionalLight: 0, HemisphereLight: 0 };
+    this.scene.traverseVisible((o) => { if (o.isLight && o.type in have) have[o.type]++; });
+    const pad = new THREE.Group();
+    for (let i = have.PointLight; i < poolSize + 12; i++) pad.add(new THREE.PointLight(0xffffff, 0, 1));
+    for (let i = have.DirectionalLight; i < 2; i++) pad.add(new THREE.DirectionalLight(0xffffff, 0));
+    for (let i = have.HemisphereLight; i < 1; i++) pad.add(new THREE.HemisphereLight(0xffffff, 0x000000, 0));
+    if (!pad.children.length) return;
+    this._lightPad = pad;
+    this.scene.add(pad);
   }
 
   // ---------------- multiplayer wiring ----------------
@@ -7001,8 +7043,10 @@ export class Game {
     // painted a glow blob on building ROOFS; low (1.5) it blew out a hotspot on
     // the character's own HEAD. Disable it outdoors; keep it for the dungeon and
     // the tavern interior where the hero genuinely carries the light.
+    // Off by intensity, not .visible, so the light count (and every compiled
+    // shader) stays the same between the square and the tavern.
     const outdoorTown = this.inTown && !this.inTavern;
-    this.playerLight.visible = !outdoorTown;
+    if (outdoorTown) this.playerLight.intensity = 0;
     this.playerLight.position.set(p.pos.x, 3.2, p.pos.z);
 
     // audio listener

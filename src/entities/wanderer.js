@@ -3,6 +3,7 @@ import { FLOOR } from '../world/dungeon.js';
 import { TILE, tileToWorld, buildNpcModel } from '../world/meshbuilder.js';
 import { roaster } from '../ai/roaster.js';
 import { ACT_BOSSES } from './enemies.js';
+import { recolorAtlas } from './heroModel.js';
 
 // Old Fenwick, the Mad Prophet of Embervale. Wanders the square on his own,
 // and when you come close he reads YOU — your name, class, wounds, wallet,
@@ -210,39 +211,25 @@ const FENWICK_SCALE = 1.25;
 // skin swatch (same layout heroModel's skin tinting relies on). Repaint every
 // NON-skin texel to a warm grey keyed off its own luminance so the cloth keeps
 // its baked shading but loses its dyed color: Gandalf-the-Grey robes. Face and
-// hands (skin tile) keep their tone. Returns a CanvasTexture or null if the
-// source image is not decoded yet.
+// hands (skin tile) keep their tone. Returns a texture or null if the source
+// image is not decoded yet.
 function makeGreyClothTexture(srcTex) {
-  const img = srcTex && srcTex.image;
-  if (!img || !img.width) return null;
-  const w = img.width, h = img.height;
-  const canvas = document.createElement('canvas');
-  canvas.width = w; canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(img, 0, 0, w, h);
-  const data = ctx.getImageData(0, 0, w, h);
-  const px = data.data;
-  // Skin tile: UV x [0,0.125) y [0.875,1), which is the TOP-LEFT cell in image
-  // space (image y grows downward).
-  const tw = Math.ceil(w / 8), th = Math.ceil(h / 8);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      if (x < tw && y < th) continue; // keep the skin tile untouched
-      const i = (y * w + x) * 4;
-      const lum = (px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114) / 255;
-      const shade = 0.25 + lum * 0.75; // keep the baked shading, lift the floor
-      px[i] = Math.min(255, 224 * shade);
-      px[i + 1] = Math.min(255, 220 * shade);
-      px[i + 2] = Math.min(255, 210 * shade);
+  return recolorAtlas(srcTex, (px, w, h) => {
+    // Skin tile: UV x [0,0.125) y [0.875,1), which is the TOP-LEFT cell in
+    // image space (image y grows downward).
+    const tw = Math.ceil(w / 8), th = Math.ceil(h / 8);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (x < tw && y < th) continue; // keep the skin tile untouched
+        const i = (y * w + x) * 4;
+        const lum = (px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114) / 255;
+        const shade = 0.25 + lum * 0.75; // keep the baked shading, lift the floor
+        px[i] = 224 * shade;
+        px[i + 1] = 220 * shade;
+        px[i + 2] = 210 * shade;
+      }
     }
-  }
-  ctx.putImageData(data, 0, 0);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.flipY = srcTex.flipY;
-  tex.colorSpace = srcTex.colorSpace;
-  tex.wrapS = srcTex.wrapS;
-  tex.wrapT = srcTex.wrapT;
-  return tex;
+  });
 }
 
 // Whiten only the HAIR tile of the atlas so whatever hair shows under the hat
@@ -251,30 +238,18 @@ function makeGreyClothTexture(srcTex) {
 // (verified by pixel-sampling the atlas: that cell holds the dark hair color).
 // The face and skin tiles stay untouched.
 function makeWhiteHairTexture(srcTex) {
-  const img = srcTex && srcTex.image;
-  if (!img || !img.width) return null;
-  const w = img.width, h = img.height;
-  const canvas = document.createElement('canvas');
-  canvas.width = w; canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(img, 0, 0, w, h);
-  const tw = Math.ceil(w / 8), th = Math.ceil(h / 8);
-  const data = ctx.getImageData(tw, 0, tw, th);
-  const px = data.data;
-  for (let i = 0; i < px.length; i += 4) {
-    const lum = (px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114) / 255;
-    const shade = 0.75 + lum * 0.25; // hair source is near-black: mostly flat white-grey
-    px[i] = Math.min(255, 232 * shade);
-    px[i + 1] = Math.min(255, 230 * shade);
-    px[i + 2] = Math.min(255, 224 * shade);
-  }
-  ctx.putImageData(data, tw, 0);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.flipY = srcTex.flipY;
-  tex.colorSpace = srcTex.colorSpace;
-  tex.wrapS = srcTex.wrapS;
-  tex.wrapT = srcTex.wrapT;
-  return tex;
+  return recolorAtlas(srcTex, (px, w, h) => {
+    const tw = Math.ceil(w / 8), th = Math.ceil(h / 8);
+    for (let y = 0; y < th; y++) {
+      for (let i = (y * w + tw) * 4, e = (y * w + 2 * tw) * 4; i < e; i += 4) {
+        const lum = (px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114) / 255;
+        const shade = 0.75 + lum * 0.25; // hair source is near-black: mostly flat white-grey
+        px[i] = 232 * shade;
+        px[i + 1] = 230 * shade;
+        px[i + 2] = 224 * shade;
+      }
+    }
+  });
 }
 
 // Long tapered grey beard + moustache + bushy brows, parented to the HEAD BONE

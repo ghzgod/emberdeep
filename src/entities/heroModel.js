@@ -25,7 +25,7 @@ const MODEL_FILES = {
 };
 
 // Only the original KayKit rigs share the 8x8 palette-atlas layout that
-// tintAtlasTile (applySkinTone/applyHairColor below) assumes. The Quaternius
+// tintAtlas (applySkinTone/applyHairColor below) assumes. The Quaternius
 // Town* bodies bake their look into ordinary per-part textures with a
 // different layout, so running the atlas tinter on them would recolor an
 // arbitrary square of cloth/skin instead of the intended tile - skip the tone
@@ -73,20 +73,15 @@ const MAGE_HOODED_HEAD_ANCHOR = { top: 2.2512, cx: 0, cz: 0.0108, r: 0.5783 };
 // hood-cloth greens, (col 2, row 0) is the near-black face-mask/hood-shadow
 // and (col 1, rows 0 and 1) are leather trims (both left alone). Repaints
 // face -> the player's chosen skin tone and cloth -> the equipped hood's
-// rarity colour by chaining tintAtlasTile. IMPORTANT: always call this on
+// rarity colour by chaining tintAtlas. IMPORTANT: always call this on
 // the PRISTINE template map, never on its own previous output -
-// tintAtlasTile derives shading from the current pixels, so re-tinting an
+// tintAtlas derives shading from the current pixels, so re-tinting an
 // already-tinted tile compounds darker on every equip change.
 export function tintHoodedHeadMap(srcTex, skinHex, rarityHex) {
-  let t = tintAtlasTile(srcTex, 0, 1, skinHex);
-  if (!t) return null;
-  t = tintAtlasTile(t, 1, 2, rarityHex) || t;
-  t = tintAtlasTile(t, 1, 3, rarityHex) || t;
-  // the hood's inner lining (remapped onto this tile by shadeHoodedHead): a
-  // deep shade of the same cloth, so the face sits back inside the hood
+  // the hood's inner lining (remapped onto its own tile by shadeHoodedHead)
+  // gets a deep shade of the same cloth, so the face sits back inside the hood
   const dark = (((rarityHex >> 16) & 255) * 0.35) << 16 | (((rarityHex >> 8) & 255) * 0.35) << 8 | ((rarityHex & 255) * 0.35);
-  t = tintAtlasTile(t, HOOD_LINING_TILE[0], HOOD_LINING_TILE[1], dark) || t;
-  return t;
+  return tintAtlas(srcTex, [[0, 1, skinHex], [1, 2, rarityHex], [1, 3, rarityHex], [HOOD_LINING_TILE[0], HOOD_LINING_TILE[1], dark]]);
 }
 
 // Rogue_Head_Hooded as authored reads like a cut-out: the inside of the hood
@@ -368,7 +363,7 @@ export function skinToneById(id) {
 }
 
 // Player-chosen hair colors for character creation. Same 8x8 atlas grid as
-// SKIN_TONES above; the hair tile (see tintAtlasTile's col:1/row:0 below) gets
+// SKIN_TONES above; the hair tile (see tintAtlas's col:1/row:0 below) gets
 // the same treatment. A null/missing id means "leave the rig's own baked hair
 // alone" (old saves, peers who haven't picked one yet).
 export const HAIR_TONES = [
@@ -389,7 +384,7 @@ export function hairToneById(id) {
 // Player-chosen eye colors for character creation. Unlike SKIN_TONES/HAIR_TONES
 // above, the KayKit atlas has no dedicated flat-color eye tile - the iris/pupil
 // detail is painted directly into the head texture at the eyes' fixed UV spot,
-// so tintAtlasTile can't retint just that (it would also recolor the skin
+// so tintAtlas can't retint just that (it would also recolor the skin
 // pixels sharing the same tile). See addEyeDiscs below for how this is applied
 // instead. Brown is the default so an untouched/old save still shows a normal
 // eye colour rather than nothing.
@@ -778,49 +773,81 @@ function addHairMesh(mesh, headMesh, style, hex) {
 // grid. The top-left tile (UV x:[0,0.125) y:[0.875,1)) is the skin swatch (head
 // + hands sample only that tile) and the tile immediately to its right (col 1,
 // same row) is the hair swatch (verified in wanderer.js's makeWhiteHairTexture).
-// Recoloring either tile clones the shared texture onto a canvas, repaints just
+// Recoloring either tile copies the shared atlas pixels, repaints just
 // that one cell to the chosen tone (preserving the tile's baked light-to-dark
 // shading via luminance), and hands the clone back as a fresh material map -
 // every other tile (cloth/armor/etc.) is untouched. `srcTex` may itself already
-// be a previously-tinted CanvasTexture (e.g. skin tint applied first, then hair)
-// so chained calls extend the same canvas lineage instead of re-deriving from
+// be a previously-tinted texture (e.g. skin tint applied first, then hair)
+// so chained calls extend the same pixel lineage instead of re-deriving from
 // scratch twice. Returns a new THREE.Texture or null if the source image isn't
 // decoded yet.
-function tintAtlasTile(srcTex, col, row, hex) {
-  const img = srcTex && srcTex.image;
+// Several tiles in one pass ([[col, row, hex], ...]) onto ONE new texture.
+// Works on plain pixel arrays, never on canvases: each source atlas image is
+// read back once (cached per image), every tint copies that array, repaints
+// its tiles in JS and uploads it as a DataTexture whose pixels stay on
+// userData.px, so a chained tint (skin, then hair) reads the previous result
+// with no readback at all. Canvas readbacks (getImageData, or drawImage of a
+// GPU canvas) per character were the multi-second hitch entering the tavern.
+const _atlasPixels = new WeakMap();
+function atlasPixels(srcTex) {
+  if (srcTex.userData && srcTex.userData.px) return srcTex.userData.px;
+  const img = srcTex.image;
   if (!img || !img.width) return null;
-  const w = img.width, h = img.height;
-  const canvas = document.createElement('canvas');
-  canvas.width = w; canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(img, 0, 0, w, h);
-  const tw = Math.ceil(w / 8), th = Math.ceil(h / 8);
-  const tx = col * tw, ty = row * th;
-  const data = ctx.getImageData(tx, ty, tw, th);
-  const px = data.data;
-  const r = (hex >> 16) & 255, g = (hex >> 8) & 255, b = hex & 255;
-  for (let i = 0; i < px.length; i += 4) {
-    const lum = (px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114) / 255;
-    const shade = 0.55 + lum * 0.6; // keep some floor so deep tones don't crush to black
-    px[i] = Math.min(255, r * shade);
-    px[i + 1] = Math.min(255, g * shade);
-    px[i + 2] = Math.min(255, b * shade);
+  let px = _atlasPixels.get(img);
+  if (!px) {
+    const c = document.createElement('canvas');
+    c.width = img.width; c.height = img.height;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0);
+    px = ctx.getImageData(0, 0, img.width, img.height).data;
+    _atlasPixels.set(img, px);
   }
-  ctx.putImageData(data, tx, ty);
-  const tex = new THREE.CanvasTexture(canvas);
+  return px;
+}
+// Copy srcTex's atlas pixels, let paint(px, w, h) repaint them in place
+// (image space: row 0 is the top of the atlas), and return the result as a
+// new texture with the source's sampling settings. Null if not decoded yet.
+export function recolorAtlas(srcTex, paint) {
+  const src = srcTex && atlasPixels(srcTex);
+  if (!src) return null;
+  const w = srcTex.image.width, h = srcTex.image.height;
+  const px = new Uint8ClampedArray(src);
+  paint(px, w, h);
+  const tex = new THREE.DataTexture(px, w, h, THREE.RGBAFormat);
+  tex.userData.px = px;
+  tex.userData.tinted = true;
   tex.flipY = srcTex.flipY;
   tex.colorSpace = srcTex.colorSpace;
   tex.wrapS = srcTex.wrapS;
   tex.wrapT = srcTex.wrapT;
+  tex.magFilter = THREE.LinearFilter;
   // No mipmaps (Obsidian 713): auto-generated mips average this repainted
   // tile with its untouched (light) neighbor tiles across the 8x8 grid, so a
   // DARK skin/hair tint sampled at smaller mip levels grows white seam lines
   // exactly at the UV island borders (hairline, neck). The atlas is flat toon
-  // color, so plain bilinear sampling of the full-res canvas loses nothing.
+  // color, so plain bilinear sampling of the full-res texture loses nothing.
   tex.generateMipmaps = false;
   tex.minFilter = THREE.LinearFilter;
   tex.needsUpdate = true;
   return tex;
+}
+function tintAtlas(srcTex, jobs) {
+  return recolorAtlas(srcTex, (px, w, h) => {
+    const tw = Math.ceil(w / 8), th = Math.ceil(h / 8);
+    for (const [col, row, hex] of jobs) {
+      const r = (hex >> 16) & 255, g = (hex >> 8) & 255, b = hex & 255;
+      const x0 = col * tw, x1 = Math.min(w, x0 + tw), y1 = Math.min(h, (row + 1) * th);
+      for (let y = row * th; y < y1; y++) {
+        for (let i = (y * w + x0) * 4, e = (y * w + x1) * 4; i < e; i += 4) {
+          const lum = (px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114) / 255;
+          const shade = 0.55 + lum * 0.6; // keep some floor so deep tones don't crush to black
+          px[i] = r * shade;
+          px[i + 1] = g * shade;
+          px[i + 2] = b * shade;
+        }
+      }
+    }
+  });
 }
 
 // Repaint the skin tile (grid cell 0,0) on every mesh that uses the model's
@@ -832,7 +859,7 @@ function tintAtlasTile(srcTex, col, row, hex) {
 // (0,1) and (1,1). Tinting only (0,0) recoloured the face but left a light
 // "white" neck under a dark face. We tint ALL skin swatches - but NOT the hair
 // tile (1,0), which is also a warm tan and is coloured separately by
-// applyHairColor. (col, row) pairs below match tintAtlasTile's argument order.
+// applyHairColor. (col, row) pairs below match tintAtlas's argument order.
 // The KayKit atlas holds skin across SIX swatches (Obsidian 823): the FACE is
 // the light set (0,0)/(0,1)/(1,1), but the NECK / chin / wrist skin - the parts
 // the user saw stay "white/wrong" under a tinted face - sample the darker skin-
@@ -840,15 +867,30 @@ function tintAtlasTile(srcTex, col, row, hex) {
 // neck+wrist skin and NOT leather/armour (those live on other tiles and stayed
 // untinted), so tinting all six recolours the whole skin without touching gear.
 const SKIN_TILES = [[0, 0], [0, 1], [1, 1], [5, 0], [6, 0], [5, 1]];
+
+// Skin and hair tints are pure functions of (source map, tiles, colour), so
+// every character sharing a tone shares one texture: a tavern full of patrons
+// tints each distinct tone once instead of once per patron. Entries are never
+// disposed here (they are in use); the cap only bounds how many stay findable.
+const _tintCache = new Map();
+function cachedTint(src, tiles, hex) {
+  const key = src.uuid + '|' + tiles.map((t) => t[0] + ',' + t[1]).join(';') + '|' + hex;
+  let out = _tintCache.get(key);
+  if (out) return out;
+  out = tintAtlas(src, tiles.map(([c, r]) => [c, r, hex]));
+  if (!out) return null; // image not decoded yet: nothing tinted, nothing cached
+  if (_tintCache.size >= 32) _tintCache.delete(_tintCache.keys().next().value);
+  _tintCache.set(key, out);
+  return out;
+}
+
 function applySkinTone(mesh, hex) {
   let tinted = null, srcMat = null;
   mesh.traverse((o) => {
     if (!o.isMesh || !o.material || !o.material.map) return;
     if (!srcMat) {
       srcMat = o.material;
-      tinted = srcMat.map;
-      for (const [c, r] of SKIN_TILES) tinted = tintAtlasTile(tinted, c, r, hex) || tinted;
-      if (tinted === srcMat.map) tinted = null; // nothing tinted (image not decoded)
+      tinted = cachedTint(srcMat.map, SKIN_TILES, hex);
     }
     if (!tinted) return;
     o.material = o.material.clone();
@@ -861,17 +903,18 @@ function applySkinTone(mesh, hex) {
 // shared atlas material - this is the same tile the head mesh's hair/ponytail
 // geometry samples (including the female mage's baked-in ponytail, which lives
 // on the same Head mesh/material as the rest of the hair), so one recolor
-// covers both. If a mesh's map is already a tinted CanvasTexture (skin tone
+// covers both. If a mesh's map is already a tinted texture (skin tone
 // applied earlier in applyCosmetics), that becomes the source here, so the
-// hair tint layers onto the same canvas lineage rather than starting a second,
+// hair tint layers onto the same pixel lineage rather than starting a second,
 // unrelated copy of the atlas.
+const HAIR_TILE = [[1, 0]];
 export function applyHairColor(mesh, hex) {
   let tinted = null, srcMat = null;
   mesh.traverse((o) => {
     if (!o.isMesh || !o.material || !o.material.map) return;
     if (!srcMat) {
       srcMat = o.material;
-      tinted = tintAtlasTile(srcMat.map, 1, 0, hex);
+      tinted = cachedTint(srcMat.map, HAIR_TILE, hex);
     }
     if (!tinted) return;
     o.material = o.material.clone();
@@ -888,7 +931,7 @@ export function applyHairColor(mesh, hex) {
 // the legs - which is the entire point: it replaces the old rigid procedural
 // skirt/torso overlay that floated over the animating body. hex null
 // restores the undyed look (chest slot emptied). Always re-chains from the
-// pristine post-cosmetics map (userData.robeBaseMap) because tintAtlasTile
+// pristine post-cosmetics map (userData.robeBaseMap) because tintAtlas
 // derives shading from current pixels and re-tinting its own output
 // compounds darker each equip. Skips the hooded-head mesh, whose map is its
 // own separately-tinted lineage (see tintHoodedHeadMap).
@@ -904,9 +947,8 @@ export function applyRobeTint(mesh, hex) {
   let out = base;
   if (hex != null) {
     const darker = (((hex >> 16) & 255) * 0.5 << 16) | (((hex >> 8) & 255) * 0.5 << 8) | ((hex & 255) * 0.5);
-    out = tintAtlasTile(base, 0, 2, hex);
+    out = tintAtlas(base, [[0, 2, hex], [0, 3, darker]]);
     if (!out) return;
-    out = tintAtlasTile(out, 0, 3, darker) || out;
   }
   if (mesh.userData.robeTintedMap && mesh.userData.robeTintedMap !== out) mesh.userData.robeTintedMap.dispose();
   mesh.userData.robeTintedMap = hex != null ? out : null;
@@ -969,8 +1011,8 @@ function applyCosmetics(mesh, name, skinToneHex = null, hairColorHex = null) {
   }
   // A player-chosen hair color (character creation), same "explicit choice wins,
   // null falls back to the rig's own baked hair" pattern as skin tone above.
-  // Applied after skin tone so it extends that same tinted canvas lineage
-  // (see tintAtlasTile) rather than starting a second copy of the atlas.
+  // Applied after skin tone so it extends that same tinted pixel lineage
+  // (see tintAtlas) rather than starting a second copy of the atlas.
   if (hairColorHex != null) {
     applyHairColor(mesh, hairColorHex);
   }

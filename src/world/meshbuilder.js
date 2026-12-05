@@ -356,6 +356,19 @@ function swapInModel(parent, fallback, keys, build) {
       fallback.traverse((o) => o.geometry?.dispose?.());
     }
     parent.add(node);
+    // A town built as the tavern's window backdrop is flagged noLights: its
+    // models arrive a tick after the scene is set up, and any lamp they (or a
+    // facade the build callback rebuilds onto parent) carry would light the
+    // interior and change its light count (see loadTavern). Point lights only:
+    // the backdrop's own sun and sky light stay.
+    for (let r = parent; r; r = r.parent) {
+      if (r.userData.noLights) {
+        const drop = [];
+        parent.traverse((o) => { if (o.isPointLight) drop.push(o); });
+        for (const l of drop) l.removeFromParent();
+        break;
+      }
+    }
   });
 }
 
@@ -1606,7 +1619,11 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
         }
         const orb = new THREE.Mesh(new THREE.SphereGeometry(0.1, 12, 10), new THREE.MeshBasicMaterial({ color: 0xc07eff, transparent: true, opacity: 0.85 }));
         orb.position.set(0.5, 1.2, 0.35); keeper.add(orb);
-        const orbLight = new THREE.PointLight(0xb884ff, 6, 3, 2); orbLight.position.copy(orb.position); keeper.add(orbLight);
+        // A glow halo, not a point light: the keeper is hidden while he is off at
+        // the tavern, and a light inside him changed the town's light count
+        // (recompiling every shader) each time he left or came back.
+        const orbGlow = new THREE.Sprite(glowSpriteMat(0xb884ff, 0.55));
+        orbGlow.scale.setScalar(0.7); orbGlow.position.copy(orb.position); keeper.add(orbGlow);
         smokePuffs.push({ mesh: orb, baseY: orb.position.y, phase: Math.random() * Math.PI * 2, speed: 0.8 + Math.random() * 0.3, kind: 'firefly' });
       }
       // --- Modeled human shopkeeper (preferred) ---
@@ -1632,11 +1649,11 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
       const npc = buildNpcModel(vcfg.cls, vcfg.name, { gender: vcfg.gender, skinTone: vcfg.skin });
       if (npc) {
         // clear the box shopkeeper's own body meshes, but KEEP the atmospheric
-        // extras (Zoltan's floating orb + its point light) on the keeper at
+        // extras (Zoltan's floating orb + its glow halo) on the keeper at
         // their original transform so the seer still has his glowing orb.
         for (let i = keeper.children.length - 1; i >= 0; i--) {
           const c = keeper.children[i];
-          if (c.isPointLight || c.material?.transparent) continue; // orb + orb light
+          if (c.isSprite || c.material?.transparent) continue; // orb + its glow halo
           keeper.remove(c); c.geometry?.dispose?.();
         }
         // model feet sit at the keeper's local origin (ground), same as the
