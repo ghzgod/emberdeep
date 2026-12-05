@@ -56,6 +56,15 @@ export class Minimap {
     return null;
   }
 
+  // A tile changed type (secret wall opened) or a marker changed state:
+  // recolour that tile and redraw the static layer once.
+  refreshTile(x, y) {
+    const d = this.dungeon;
+    if (!d) return;
+    if (x != null) this.colors[y * d.size + x] = this.tileColor(d.grid[y]?.[x], x, y);
+    this._layerDirty = true;
+  }
+
   revealAround(px, pz, radius = 6) {
     if (!this.dungeon) return;
     const tx = Math.floor(px / TILE), ty = Math.floor(pz / TILE);
@@ -99,6 +108,21 @@ export class Minimap {
         lc.fillStyle = '#e8c05a';
         lc.fillRect(st.x * s - 1, st.y * s - 1, s + 2, s + 2);
       }
+    }
+    // Floor events (TODO 1016), once explored: unused shrine cyan, vault door
+    // gold, trap room red at its centre. Secret rooms stay unmarked.
+    for (const ev of this.dungeon.events || []) {
+      let x = ev.x, y = ev.y, color = null;
+      if (ev.type === 'shrine' && ev.s === 0) color = '#5fd4e0';
+      else if (ev.type === 'vault' && ev.s === 0) color = '#e8c05a';
+      else if (ev.type === 'trap' && ev.s !== 2 && ev.room) {
+        x = Math.floor(ev.room.x + ev.room.w / 2); y = Math.floor(ev.room.y + ev.room.h / 2); color = '#c84a3a';
+      }
+      if (!color || !this.explored[y]?.[x]) continue;
+      lc.fillStyle = color;
+      lc.beginPath();
+      lc.arc(x * s + s / 2, y * s + s / 2, Math.max(2, s * 0.7), 0, Math.PI * 2);
+      lc.fill();
     }
     if (this.dungeon.town) {
       // vendor markers in the game palette: blood, parchment, deep purple

@@ -13,6 +13,13 @@ export const RARITIES = {
   legendary: { name: 'Legendary', mult: 4.0, color: 0xff8c1a, css: 'legendary', weight: 0 }, // pinnacle: earned only
 };
 
+// Colorblind-safe drop colours (TODO 1019), the same palette body.cb-rarity
+// applies to the UI, so a ground drop and its tooltip always agree.
+const CB_COLORS = { common: 0xb8b8b8, rare: 0x4aa3ff, epic: 0xff9f1a, legendary: 0xfff2a8 };
+let _cbRarity = false;
+export function setColorblindRarity(on) { _cbRarity = !!on; }
+export function rarityColor(r) { return (_cbRarity && CB_COLORS[r]) || RARITIES[r]?.color || 0x8a8a8a; }
+
 // Legendary uniques come in two pools:
 //  - GAMBLE pool: only Zoltan's risky Mystery Relics can produce these.
 //  - DROP pool: money can't buy them — only minibosses and the Dungeon Lord
@@ -596,7 +603,7 @@ export class LootSystem {
   }
 
   dropGear(x, z, item, did = null) {
-    const color = RARITIES[item.rarity].color;
+    const color = rarityColor(item.rarity);
     const g = new THREE.Group();
     // shared per-rarity materials (753); epic/legendary get their own
     // brighter variants so the shared base is never mutated per-drop
@@ -685,6 +692,7 @@ export class LootSystem {
       // Greed mastery + an offhand's goldFind proc stack additively.
       const amount = Math.round(d.amount * (1 + 0.06 * p.skillRank('greed') + (p.goldFindPct || 0) / 100));
       p.gold += amount;
+      game.statAdd('gold', amount);
       audio.play('coin_pickup', { volume: 0.7, throttleMs: 60 });
       game.ui.floaters.spawn(p.pos, `+${amount}g`, 'gold');
     } else if (d.kind === 'potion') {
@@ -699,6 +707,7 @@ export class LootSystem {
         game.ui.floaters.spawn(p.pos, '🎒 +3 inventory slots!', 'crit');
       } else {
         p.gold += 50;
+        game.statAdd('gold', 50);
         audio.play('coin_pickup');
         game.ui.floaters.spawn(p.pos, 'Bags full — +50g', 'gold');
       }

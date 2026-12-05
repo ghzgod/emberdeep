@@ -328,10 +328,180 @@ export function generateDungeon(floor) {
     }
   }
 
-  return { grid, size: GRID, rooms, spawn, stairs, torches, chests, doors, enemies, boss: null,
+  // Floor events (TODO 1016) run LAST on a private RNG seeded from the finished
+  // layout, so they never shift the seeded Math.random stream the rest of the
+  // generator already consumed (existing floors keep their exact layout).
+  const events = planFloorEvents({ grid, rooms, floor, spawn, stairs, doors, chests, torches, props,
+    destructibleWalls, spawnRoom, stairsRoom, skip: [decor.hallRoom, decor.naveRoom, courtyardRoom] });
+
+  return { grid, size: GRID, rooms, spawn, stairs, torches, chests, doors, enemies, boss: null, events,
+    // JSON drops a Set, so guests rebuild destructibleWalls from this list
+    destructibleList: [...destructibleWalls],
     scuffs, rubble, pits, props, chasmTiles, bridgeTiles, rubbleWalls, destructibleWalls,
     archetype, columns: decor.columns || [], pews: decor.pews || [], altar: decor.altar || null,
     naveRoom: decor.naveRoom || null, heights, daisTiles, sunkTiles };
+}
+
+// ---------------- Floor events (TODO 1016) ----------------
+// Plain-data event records on dungeon.events (JSON-safe so the host's world
+// broadcast carries them to guests). Runtime behaviour lives in floorEvents.js.
+//   shrine {x,y}            secret {x,y = cracked wall, room, chest}
+//   trap   {room, gates[], chest}   vault {x,y = door, room, chests[]}
+// `s` is the shared state int (0 = fresh).
+const EV_SIDES = [{ dx: 0, dy: -1 }, { dx: 0, dy: 1 }, { dx: -1, dy: 0 }, { dx: 1, dy: 0 }];
+const evOpen = (t) => t === FLOOR || t === BRIDGE || t === DOOR;
+
+function eventRng(floor, spawn, stairs, rooms) {
+  let h = Math.imul(floor + 1, 2654435761) ^ Math.imul(spawn.x * 64 + spawn.y + 1, 40503) ^ Math.imul(stairs.x * 64 + stairs.y + 7, 69069);
+  for (const r of rooms) h = Math.imul(h ^ (r.x * 131 + r.y * 17 + r.w * 7 + r.h), 16777619);
+  let s = h >>> 0;
+  // mulberry32
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function evShuffle(arr, rng) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+// Carve a closed annex (secret room / vault) behind a wall of `room`.
+// depth runs away from the host room, width runs along its edge. Every cell of
+// the footprint and a 1-tile ring around it must be VOID/WALL so the annex is
+// sealed from everything except the single connecting cell W.
+function carveAnnex(g, room, depth, width, rng, nearAny) {
+  const { grid } = g;
+  const dirs = evShuffle(EV_SIDES.slice(), rng);
+  const half = (width - 1) / 2;
+  for (const dir of dirs) {
+    const edge = [];
+    if (dir.dy === -1) for (let x = room.x + 1; x < room.x + room.w - 1; x++) edge.push({ x, y: room.y - 1 });
+    else if (dir.dy === 1) for (let x = room.x + 1; x < room.x + room.w - 1; x++) edge.push({ x, y: room.y + room.h });
+    else if (dir.dx === -1) for (let y = room.y + 1; y < room.y + room.h - 1; y++) edge.push({ x: room.x - 1, y });
+    else for (let y = room.y + 1; y < room.y + room.h - 1; y++) edge.push({ x: room.x + room.w, y });
+    evShuffle(edge, rng);
+    const px = dir.dy !== 0 ? 1 : 0, py = dir.dx !== 0 ? 1 : 0;
+    for (const W of edge) {
+      if (grid[W.y][W.x] !== WALL) continue;
+      const ix = W.x - dir.dx, iy = W.y - dir.dy;
+      if (grid[iy][ix] !== FLOOR || nearAny(ix, iy)) continue;
+      let ok = true;
+      for (let k = 0; k <= depth + 1 && ok; k++) {
+        for (let p = -(half + 1); p <= half + 1; p++) {
+          const x = W.x + dir.dx * k + px * p, y = W.y + dir.dy * k + py * p;
+          if (x < 2 || y < 2 || x > GRID - 3 || y > GRID - 3) { ok = false; break; }
+          const t = grid[y][x];
+          if (t !== VOID && t !== WALL) { ok = false; break; }
+        }
+      }
+      if (!ok) continue;
+      const cells = [];
+      for (let k = 1; k <= depth; k++) {
+        for (let p = -half; p <= half; p++) {
+          const x = W.x + dir.dx * k + px * p, y = W.y + dir.dy * k + py * p;
+          grid[y][x] = FLOOR;
+          cells.push({ x, y });
+        }
+      }
+      addWalls(grid); // wall in the new room (and nothing else: all other VOID is already walled)
+      const room2 = { x: Math.min(...cells.map((c) => c.x)), y: Math.min(...cells.map((c) => c.y)) };
+      room2.w = Math.max(...cells.map((c) => c.x)) - room2.x + 1;
+      room2.h = Math.max(...cells.map((c) => c.y)) - room2.y + 1;
+      return { W, dir, px, py, room: room2 };
+    }
+  }
+  return null;
+}
+
+function planFloorEvents(g) {
+  const { grid, rooms, floor, spawn, stairs, chests, torches, props, doors } = g;
+  const rng = eventRng(floor, spawn, stairs, rooms);
+  const roll = rng();
+  const want = roll < 0.25 ? 0 : roll < 0.7 ? 1 : 2;
+  const events = [];
+  if (!want) return events;
+
+  const used = new Set();
+  const cleanRoom = (r) => {
+    if (r === g.spawnRoom || r === g.stairsRoom || g.skip.includes(r) || used.has(r) || r.w < 5 || r.h < 5) return false;
+    for (let y = r.y; y < r.y + r.h; y++) for (let x = r.x; x < r.x + r.w; x++) if (grid[y][x] !== FLOOR) return false;
+    return !(stairs.x >= r.x && stairs.x < r.x + r.w && stairs.y >= r.y && stairs.y < r.y + r.h);
+  };
+  const nearAny = (x, y) =>
+    chests.some((c) => Math.abs(c.x - x) + Math.abs(c.y - y) < 3) ||
+    doors.some((d) => Math.abs(d.x - x) + Math.abs(d.y - y) < 2) ||
+    Math.hypot(x - spawn.x, y - spawn.y) < 3 || Math.hypot(x - stairs.x, y - stairs.y) < 3;
+  // a free FLOOR tile near a room's centre, clear of other chests
+  const spot = (r) => {
+    const c = roomCenter(r);
+    for (let rad = 0; rad <= 2; rad++) for (let dy = -rad; dy <= rad; dy++) for (let dx = -rad; dx <= rad; dx++) {
+      const x = c.x + dx, y = c.y + dy;
+      if (grid[y]?.[x] === FLOOR && !chests.some((q) => Math.abs(q.x - x) + Math.abs(q.y - y) < 2)) return { x, y };
+    }
+    return null;
+  };
+  const claim = (r) => { used.add(r); };
+  const clearPropsNear = (x, y) => {
+    for (let i = props.length - 1; i >= 0; i--) if (Math.abs(props[i].x - x) + Math.abs(props[i].y - y) < 3) props.splice(i, 1);
+    for (let i = torches.length - 1; i >= 0; i--) if (Math.abs(torches[i].x - x) + Math.abs(torches[i].y - y) < 2) torches.splice(i, 1);
+  };
+  const pickRoom = () => {
+    const c = evShuffle(rooms.filter(cleanRoom), rng);
+    return c[0] || null;
+  };
+
+  const types = evShuffle(['shrine', 'secret', 'trap', 'vault'], rng);
+  for (const type of types) {
+    if (events.length >= want) break;
+    const r = pickRoom();
+    if (!r) break;
+    if (type === 'shrine') {
+      const t = spot(r);
+      if (!t) continue;
+      claim(r);
+      clearPropsNear(t.x, t.y);
+      events.push({ type, x: t.x, y: t.y, s: 0 });
+    } else if (type === 'secret' || type === 'vault') {
+      const secret = type === 'secret';
+      const a = carveAnnex(g, r, 3, secret ? 3 : 5, rng, nearAny);
+      if (!a) continue;
+      claim(r);
+      const { W, dir, px, py } = a;
+      clearPropsNear(W.x - dir.dx, W.y - dir.dy);
+      const cell = (k, p) => ({ x: W.x + dir.dx * k + px * p, y: W.y + dir.dy * k + py * p });
+      if (secret) {
+        g.destructibleWalls.add(`${W.x},${W.y}`);
+        events.push({ type, x: W.x, y: W.y, room: a.room, chest: cell(2, 0), s: 0 });
+      } else {
+        grid[W.y][W.x] = DOOR;
+        events.push({ type, x: W.x, y: W.y, v: dir.dy !== 0, room: a.room, chests: [cell(2, -1), cell(2, 1)], s: 0 });
+      }
+    } else { // trap
+      const gates = [];
+      const add = (x, y, v) => { if (evOpen(grid[y]?.[x])) gates.push({ x, y, v }); };
+      for (let x = r.x; x < r.x + r.w; x++) { add(x, r.y - 1, true); add(x, r.y + r.h, true); }
+      for (let y = r.y; y < r.y + r.h; y++) { add(r.x - 1, y, false); add(r.x + r.w, y, false); }
+      if (gates.length < 1 || gates.length > 4) continue;
+      const t = spot(r);
+      if (!t) continue;
+      claim(r);
+      for (const gt of gates) {
+        grid[gt.y][gt.x] = DOOR; // closed unless game.openedDoors lists it (floorEvents opens it)
+        const di = doors.findIndex((d) => d.x === gt.x && d.y === gt.y);
+        if (di >= 0) doors.splice(di, 1); // floorEvents owns this door now
+      }
+      events.push({ type, room: { x: r.x, y: r.y, w: r.w, h: r.h }, gates, chest: t, s: 0 });
+    }
+  }
+  return events;
 }
 
 // ---------------- Architecture archetypes ----------------
@@ -537,7 +707,7 @@ function placeTorches(grid) {
   return torches;
 }
 
-function pickEnemyType(floor) {
+export function pickEnemyType(floor) {
   // Weighted pools shift with depth within act 1, then all types roam.
   const af = floor > 10 ? 10 : floor;
   const pools = [

@@ -213,6 +213,7 @@ const STROKE = {
   unlock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.7-1.6"/>',
   ban: '<circle cx="12" cy="12" r="8.5"/><path d="M6 6l12 12"/>',
   spiral: '<path d="M10.5 11a1.6 1.6 0 0 1 3.2 0 3.1 3.1 0 0 1-6.2 0 4.7 4.7 0 0 1 9.4 0 6.4 6.4 0 0 1-6.4 6.4"/>',
+  download: '<path d="M12 4v11"/><path d="m7.5 11 4.5 4.5 4.5-4.5"/><path d="M5 19.5h14"/>',
 };
 
 // Class -> save-slot mark

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { Input } from './core/input.js';
-import { SaveManager } from './core/save.js';
+import { SaveManager, blankStats, cleanStats, cleanKiller } from './core/save.js';
 import { audio } from './core/audio.js';
 import { generateDungeon, generateTown, FLOOR, WALL, DOOR, BRIDGE } from './world/dungeon.js';
 import { buildDungeonMeshes, TILE, tileToWorld, worldToTile, setWallCellStage, buildNpcModel } from './world/meshbuilder.js';
@@ -12,7 +12,7 @@ import { attachEnemyModel, typeModelKey, bossModelKey } from './entities/enemyMo
 import { buildAnimatedHero, tintHoodedHeadMap, anchorToBodyBone, applyRobeTint } from './entities/heroModel.js';
 import { CLASSES, buildHeroMesh } from './entities/classes.js';
 import { ProjectileSystem } from './entities/projectiles.js';
-import { LootSystem, generateGear, sellValue, gambleItem, dropLegendary, RARITIES, newItemId, WEAPON_ELEMENTS } from './entities/loot.js';
+import { LootSystem, generateGear, sellValue, gambleItem, dropLegendary, RARITIES, newItemId, WEAPON_ELEMENTS, setColorblindRarity } from './entities/loot.js';
 
 // Alchemist buff elixirs: consumables drunk from the inventory that grant a
 // temporary boon via the existing buff system (damageMult / damageTakenMult).
@@ -22,6 +22,7 @@ const ELIXIRS = [
   { key: 'frenzy', icon: '🧪', name: 'Frenzy Tonic',       rarity: 'epic', buff: { id: 'elixir-frenzy', duration: 30, damageMult: 1.6 },     label: '+60% damage for 30s' },
 ];
 import { net } from './net/net.js';
+import * as FloorEvents from './world/floorEvents.js';
 import { voice } from './net/voice.js';
 import { ParticleSystem } from './combat/particles.js';
 import { UI } from './ui/ui.js';
@@ -38,6 +39,17 @@ import { TouchControls, isTouchDevice } from './core/touch.js';
 const MAX_FLOOR = 50;
 const HITSTOP_SCALE = 0.05; // world dt multiplier while a hit-stop is active
 const ROMAN = [null, 'I', 'II', 'III', 'IV', 'V'];
+
+// Every keyboard action the player can rebind (TODO 1019). Arrow keys stay as
+// fixed movement alternates; Escape always opens/closes the pause menu and
+// backs out of panels (the bound pause key is an addition to it).
+export const DEFAULT_KEYBINDS = {
+  moveUp: 'KeyW', moveDown: 'KeyS', moveLeft: 'KeyA', moveRight: 'KeyD',
+  ability1: 'Digit1', ability2: 'Digit2', ability3: 'Digit3', ability4: 'Digit4',
+  potion: 'KeyR', dodge: 'Space', interact: 'KeyF', talk: 'KeyV',
+  inventory: 'Tab', quests: 'KeyJ', mastery: 'KeyK',
+  camLeft: 'KeyQ', camRight: 'KeyE', pause: 'Escape',
+};
 
 // Gear glow without a PointLight: adding/removing a light changes the scene
 // light count and makes three.js recompile every lit shader (an equip hitch).
@@ -208,7 +220,11 @@ export class Game {
         // (782) and the flirty tavern NPC's sexual lines (783). With it off,
         // rude NPCs are still dismissive but clean.
         adult18: false,
-        keybinds: { interact: 'KeyF', potion: 'KeyR', talk: 'KeyV', inventory: 'Tab', quests: 'KeyJ', mastery: 'KeyK', dodge: 'Space' } },
+        keybinds: { ...DEFAULT_KEYBINDS },
+        // accessibility (TODO 1019): reduce motion defaults to the OS preference,
+        // text size is a percentage (100/115/130), cbRarity swaps the rarity palette
+        reduceMotion: !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches),
+        textSize: 100, cbRarity: false },
       savedSettings || {}
     );
     // first-ever visit: run the dialogue-forward auto-balance so the mix is
@@ -231,7 +247,9 @@ export class Game {
       this.settings.batterySaver = true;
     }
     // ensure keybinds exist on older saves
-    this.settings.keybinds = Object.assign({ interact: 'KeyF', potion: 'KeyR', talk: 'KeyV', inventory: 'Tab', quests: 'KeyJ', mastery: 'KeyK', dodge: 'Space' }, this.settings.keybinds || {});
+    this.settings.keybinds = this.cleanKeybinds(this.settings.keybinds);
+    if (![100, 115, 130].includes(this.settings.textSize)) this.settings.textSize = 100;
+    this.applyAccessibility();
     // restore the last camera zoom (clamped in case of a hand-edited value)
     this.camZoom = Math.min(1.5, Math.max(0.12, this.settings.camZoom || 1));
     // one-time migration: settings saved before push-to-talk became the
@@ -308,6 +326,11 @@ export class Game {
     this.kills = 0;
     this._hitStopUntil = 0; // performance.now() deadline of the current hit-stop
     this.deaths = 0;
+    // run = since the hero last left town for the dungeon (see startRun)
+    this.run = null;
+    this.lifetime = blankStats();
+    this._keepRun = false;
+    this._hitKind = null; // set around enemy hits so the killing blow can be typed
     this.bossDefeated = false;
     this.actsCleared = 0;
     this.elitesKilled = 0;
@@ -500,6 +523,8 @@ export class Game {
     this.floor = 1;
     this.kills = 0;
     this.deaths = 0;
+    this.run = null;
+    this.lifetime = blankStats();
     this.bossDefeated = false;
     this.actsCleared = 0;
     this.elitesKilled = 0;
@@ -525,6 +550,16 @@ export class Game {
     this.floor = data.floor || 1;
     this.kills = data.kills || 0;
     this.deaths = data.deaths || 0;
+    // old saves carry no stats: they load as zeros. A mid-dungeon refresh
+    // resumes the same run instead of starting a new one.
+    this.lifetime = cleanStats(data.lifetime);
+    this.run = null;
+    this._keepRun = false;
+    if (data.inDungeon && data.run && typeof data.run === 'object') {
+      this.run = cleanStats(data.run);
+      this.run.killer = cleanKiller(data.run.killer);
+      this._keepRun = true;
+    }
     this.bossDefeated = data.bossDefeated || false;
     // saves from the single-act era: their "victory" was only Act I's boss
     if (this.bossDefeated && this.floor <= 11) this.bossDefeated = false;
@@ -648,6 +683,38 @@ export class Game {
     }
   }
 
+  // ---- per-run stats (TODO 1018) ----
+  startRun() {
+    this.run = blankStats();
+    this.run.killer = null;
+    this.lifetime.runs++;
+  }
+
+  // Bump a counter on the lifetime totals and, while in the dungeon, the run.
+  statAdd(key, n) {
+    if (!(n > 0)) return;
+    this.lifetime[key] += n;
+    if (this.run && !this.inTown) this.run[key] += n;
+  }
+
+  // Called once, at the moment of death: name the nearest living enemy and
+  // type the blow (melee / ranged / blast). dmg is the armour-reduced hit,
+  // passed straight from Player.takeDamage.
+  recordKiller(dmg, p) {
+    if (!this.run) { this.startRun(); }
+    let best = null, bd = Infinity;
+    for (const e of this.enemies) {
+      if (e.dead) continue;
+      const dx = e.pos.x - p.pos.x, dz = e.pos.z - p.pos.z, d = dx * dx + dz * dz;
+      if (d < bd) { bd = d; best = e; }
+    }
+    this.run.killer = cleanKiller({
+      name: best ? (best.name || best.def?.name || 'An unseen foe') : 'An unseen foe',
+      dmg,
+      kind: this._hitKind || 'ranged',
+    });
+  }
+
   onPlayerDeath() {
     this.deaths++;
     roaster.onPlayerDeath(this, this.player.classDef.name);
@@ -661,7 +728,7 @@ export class Game {
     setTimeout(() => {
       if (this.state === 'playing') {
         this.state = 'dead';
-        this.ui.showGameOver(this.floor);
+        this.ui.showGameOver(this.floor, this.run || blankStats(), this.lifetime);
       }
     }, 900);
   }
@@ -1432,6 +1499,7 @@ export class Game {
     if (idx === -1) return;
     p.inventory.splice(idx, 1);
     p.gold += sellValue(item);
+    this.statAdd('gold', sellValue(item));
     audio.play('coin_pickup');
     this.requestSave();
   }
@@ -1536,6 +1604,20 @@ export class Game {
       this.requestSave();
       this.ui.openSkills();
     }
+  }
+
+  // Ability talent pick or respec (TODO 1017). Returns the reason on refusal
+  // so the Mastery screen can say it in one line.
+  chooseTalent(slot, id) {
+    if (!this.player) return null;
+    const r = this.player.chooseTalent(slot, id, this);
+    if (r.ok && r.cost !== undefined) {
+      audio.play('level_up', { volume: 0.35, rate: 1.3 });
+      this.ui.openSkills(r.cost > 0 ? `Talent changed for ${r.cost} gold.` : '');
+      return null;
+    }
+    audio.play('ui_close');
+    return r.reason;
   }
 
   toggleQuestLog() {
@@ -3395,11 +3477,17 @@ export class Game {
     await this._yieldFrame();
 
     this.teardownFloor();
+    // a run starts when the hero steps from town into the dungeon (never on
+    // floor-to-floor moves, and never when resuming a saved mid-dungeon run)
+    if (this._keepRun && this.run) this._keepRun = false;
+    else if (this.inTown || !this.run) this.startRun();
     this.inTown = false;
     this.inTavern = false;
     this.setTownAtmosphere(false);
     this._floorLoadedAt = performance.now(); // for anti-cheat clear-speed checks
     this.floor = floor;
+    if (this.run && floor > this.run.deepest) this.run.deepest = floor;
+    if (floor > this.lifetime.deepest) this.lifetime.deepest = floor;
     const theme = themeForFloor(floor);
 
     // stage 1: dungeon layout generation. (showLoading re-asserts the overlay's
@@ -3467,6 +3555,7 @@ export class Game {
       this.scene.add(e.mesh);
       this.enemies.push(e);
     }
+    FloorEvents.init(this); // shrines, secret rooms, trap rooms, vaults (TODO 1016)
 
     // act boss (the final one stays dead once slain)
     if (!cleared && this.dungeon.boss && !(actOfFloor(floor) === 5 && this.bossDefeated)) {
@@ -3809,6 +3898,7 @@ export class Game {
         this.scene.remove(m.mesh);
         this.kills++;
         this.floorKills++;
+        this.statAdd('kills', 1);
         if (m.def) audio.play(m.def.sounds.death, { pos: m.pos, volume: 0.85 });
         this.particles.burst(msg.x, 0.8, msg.z, 22, 0xd8d4c8, { speed: 4, life: 0.7 });
       }
@@ -3829,7 +3919,7 @@ export class Game {
       }
     });
     net.on('ehit', (msg) => {
-      if (!net.isHost && this.player && !this.player.dead) this.player.takeDamage(msg.dmg, this);
+      if (!net.isHost && this.player && !this.player.dead) { this._hitKind = 'melee'; this.player.takeDamage(msg.dmg, this); this._hitKind = null; }
     });
     net.on('eproj', (msg) => {
       if (!net.isHost) {
@@ -3970,6 +4060,8 @@ export class Game {
     this.floor = msg.floor;
     this.dungeon = msg.dungeon;
     const theme = themeForFloor(this.inTown ? 1 : this.floor);
+    // JSON drops the Set: rebuild it so the secret wall swaps its mesh on guests
+    if (!(this.dungeon.destructibleWalls instanceof Set)) this.dungeon.destructibleWalls = new Set(this.dungeon.destructibleList || []);
     this.dungeonMeshes = buildDungeonMeshes(this.dungeon, theme, this.inTown ? 1 : this.floor);
     this.scene.add(this.dungeonMeshes.group);
     this.openedDoors = new Set();
@@ -3982,6 +4074,7 @@ export class Game {
     this.player.pos.set(spawn.x, 0, spawn.z);
     this.player.dead = false;
     for (const spec of msg.enemies || []) this.addEnemyMirror(spec);
+    FloorEvents.init(this);
     this.floorKills = msg.fk || 0;
     this.floorEnemyTotal = msg.fe || 0;
     this.setupTorchLights(theme);
@@ -5482,8 +5575,7 @@ export class Game {
   // OS asks for reduced motion.
   hitStop(ms) {
     if (net.active) return;
-    if (this._reduceMotionMQ === undefined) this._reduceMotionMQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
-    if (this.settings.reduceMotion || this._reduceMotionMQ?.matches) return;
+    if (this.settings.reduceMotion) return; // defaults from the OS preference (settings init)
     const until = performance.now() + ms;
     if (until > this._hitStopUntil) this._hitStopUntil = until;
   }
@@ -5498,6 +5590,7 @@ export class Game {
       let crit = false;
       if (!opts.dot && this.player && Math.random() < this.player.crit) { dmg *= 1.8; crit = true; }
       dmg = Math.max(1, Math.round(dmg));
+      this.statAdd('dealt', Math.min(dmg, e.hp > 0 ? e.hp : dmg));
       e.hitFlash = 0.12;
       this.hitSparks(e.pos, crit, opts);
       if (crit) this.hitStop(45);
@@ -5513,6 +5606,7 @@ export class Game {
       crit = true;
     }
     dmg = Math.max(1, Math.round(dmg));
+    this.statAdd('dealt', Math.min(dmg, e.hp > 0 ? e.hp : dmg));
     e.hp -= dmg;
     // crits and big bites out of elites/bosses land with a short freeze
     if (crit || (!opts.dot && (e.elite || e.isBoss || e.miniboss) && e.maxHp > 0 && dmg >= e.maxHp * 0.1)) this.hitStop(45);
@@ -5593,11 +5687,13 @@ export class Game {
     if (e.elite || e.isBoss || e.miniboss) this.hitStop(70);
     this.kills++;
     this.floorKills++;
+    this.statAdd('kills', 1);
     // Event-driven learning (Obsidian 724): one quick training burst per
     // kill instead of a background every-6s timer - see learner.worker.js.
     learner.notifyEnemyDeath();
     if (e.elite) {
       this.elitesKilled++;
+      this.statAdd('elites', 1);
       this.ui.floaters.spawn(e.pos, `${e.name} falls!`, 'crit');
     }
     // seal-break moment
@@ -5649,6 +5745,7 @@ export class Game {
     // persisted, and endless floors (51+) always respawn for the infinite grind.
     if ((!net.active || net.isHost) && !this.inTown && this.floor <= MAX_FLOOR
         && this.enemies.every((en) => en.dead)) {
+      if (!this.clearedFloors[this.floor]) this.statAdd('floors', 1);
       this.clearedFloors[this.floor] = true;
     }
     this.requestSave();
@@ -5755,7 +5852,7 @@ export class Game {
       }
     } else {
       const p = this.player;
-      if (!p.dead && Math.hypot(p.pos.x - x, p.pos.z - z) < radius) p.takeDamage(damage, this);
+      if (!p.dead && Math.hypot(p.pos.x - x, p.pos.z - z) < radius) { this._hitKind = 'blast'; p.takeDamage(damage, this); this._hitKind = null; }
     }
   }
 
@@ -5771,7 +5868,9 @@ export class Game {
     if (!target) return;
     if (target.local) {
       this._lastCombatT = performance.now(); // learner trains only near real combat
+      this._hitKind = 'melee';
       this.player.takeDamage(dmg, this);
+      this._hitKind = null;
       // A big hit on the local hero provokes a taunt from a nearby elite/boss.
       if (!this.player.dead && this.player.maxHp > 0) roaster.onBigHit(this, { taken: dmg / this.player.maxHp });
     } else net.send({ t: 'ehit', dmg: Math.round(dmg) }, target.id);
@@ -5780,7 +5879,9 @@ export class Game {
   // AoE enemy attacks (golem slam) hit every hero in range.
   aoeHitPlayers(x, z, radius, dmg) {
     if (!this.player.dead && Math.hypot(this.player.pos.x - x, this.player.pos.z - z) < radius) {
+      this._hitKind = 'blast';
       this.player.takeDamage(dmg, this);
+      this._hitKind = null;
       // A big AoE hit on the local hero provokes a taunt from a nearby elite/boss.
       if (!this.player.dead && this.player.maxHp > 0) roaster.onBigHit(this, { taken: dmg / this.player.maxHp });
     }
@@ -5867,7 +5968,7 @@ export class Game {
   }
 
   shake(amount) {
-    if (!this.settings.screenShake) return;
+    if (!this.settings.screenShake || this.settings.reduceMotion) return;
     this.shakeAmount = Math.min(0.8, this.shakeAmount + amount);
   }
 
@@ -5979,6 +6080,8 @@ export class Game {
       px: this.player.pos.x, pz: this.player.pos.z,
       kills: this.kills,
       deaths: this.deaths,
+      lifetime: this.lifetime,
+      run: !this.inTown && this.run ? this.run : null,
       bossDefeated: this.bossDefeated,
       actsCleared: this.actsCleared,
       elitesKilled: this.elitesKilled,
@@ -5992,6 +6095,97 @@ export class Game {
   }
 
   saveSettings() { SaveManager.saveSettings(this.settings); }
+
+  // Hero import (TODO 1018): rebuild a slot from an untrusted file using only
+  // whitelisted fields. The player goes through Player.fromSave (stat
+  // whitelist + clamps, sanitizeAffixes, validSetId, level/gold caps), then
+  // toSave. Item text fields are coerced to plain strings and rarity to a
+  // known id. Nothing from the file is evaluated or copied wholesale.
+  sanitizeImportedHero(d) {
+    const num = (v, lo, hi, dflt = 0) => { const n = Math.floor(Number(v)); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt; };
+    const clone = JSON.parse(JSON.stringify(d.player)); // fromSave edits items in place
+    const textOf = (v, max) => String(v ?? '').replace(/[<>&"]/g, '').slice(0, max);
+    const fixItem = (it) => {
+      if (!it || typeof it !== 'object') return;
+      if ('name' in it) it.name = textOf(it.name, 60);
+      if ('rarity' in it && !RARITIES[it.rarity]) it.rarity = 'common';
+      if ('slot' in it) it.slot = textOf(it.slot, 16);
+      if ('value' in it) it.value = num(it.value, 0, 1e7);
+    };
+    if (Array.isArray(clone.inventory)) clone.inventory.forEach(fixItem);
+    if (clone.equipped && typeof clone.equipped === 'object') Object.values(clone.equipped).forEach(fixItem);
+    const pl = Player.fromSave(clone);
+    const player = pl.toSave();
+    disposeDeep(pl.mesh);
+    const life = cleanStats(d.lifetime);
+    return {
+      player,
+      floor: num(d.floor, 1, MAX_FLOOR + 1, 1),
+      inDungeon: false, inTavern: false,
+      kills: num(d.kills, 0, 1e9), deaths: num(d.deaths, 0, 1e6),
+      bossDefeated: d.bossDefeated === true,
+      actsCleared: num(d.actsCleared, 0, 5),
+      elitesKilled: num(d.elitesKilled, 0, 1e9),
+      storySeen: Array.isArray(d.storySeen) ? d.storySeen.filter((x) => typeof x === 'string').slice(0, 40).map((x) => textOf(x, 40)) : [],
+      vendorMemory: {}, clearedFloors: {},
+      lifetime: life, run: null,
+    };
+  }
+
+  // Keep only known actions bound to a single code string each. Two actions
+  // sharing a code (hand-edited settings) fall back to the default for the
+  // later one so a key can never fire two things.
+  cleanKeybinds(raw) {
+    const out = { ...DEFAULT_KEYBINDS };
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const used = new Set();
+    for (const a of Object.keys(DEFAULT_KEYBINDS)) {
+      const v = src[a];
+      if (typeof v === 'string' && v && v.length < 24 && !used.has(v)) out[a] = v;
+      used.add(out[a]);
+    }
+    // a fallback default may collide with a custom code: drop the custom one
+    const seen = new Set();
+    for (const a of Object.keys(out)) {
+      if (seen.has(out[a])) out[a] = DEFAULT_KEYBINDS[a];
+      seen.add(out[a]);
+    }
+    return out;
+  }
+
+  // Bind an action to a code. If another action already owns that code the two
+  // swap; returns the other action's id (or null) so the UI can say so.
+  setKeybind(action, code) {
+    const kb = this.settings.keybinds;
+    if (!(action in DEFAULT_KEYBINDS)) return null;
+    let swapped = null;
+    for (const a of Object.keys(kb)) {
+      if (a !== action && kb[a] === code) { kb[a] = kb[action]; swapped = a; break; }
+    }
+    kb[action] = code;
+    this.saveSettings();
+    return swapped;
+  }
+
+  resetKeybinds() {
+    this.settings.keybinds = { ...DEFAULT_KEYBINDS };
+    this.saveSettings();
+  }
+
+  // KeyI stays a second inventory key unless the player gave it to something else.
+  invAltPressed() {
+    return this.input.wasPressed('KeyI') && !Object.values(this.settings.keybinds).includes('KeyI');
+  }
+
+  // Accessibility classes + the text scale variable (TODO 1019). Idempotent.
+  applyAccessibility() {
+    const s = this.settings, b = document.body;
+    b.classList.toggle('reduce-motion', !!s.reduceMotion);
+    b.classList.toggle('cb-rarity', !!s.cbRarity);
+    setColorblindRarity(s.cbRarity); // ground drops use the same palette (next drop onward)
+    document.documentElement.style.setProperty('--ts', String((s.textSize || 100) / 100));
+    if (s.reduceMotion) this.shakeAmount = 0;
+  }
 
   // Push all mixer channels to their consumers.
   applyAudioSettings() {
@@ -6179,20 +6373,20 @@ export class Game {
         // first Escape dismisses just that card, the inventory stays open;
         // a second Escape (falling to the branch below) then closes it.
         this.ui.closeItemActions();
-      } else if (this.state === 'inventory' && (this.input.wasPressed('Tab') || this.input.wasPressed('Escape') || this.input.wasPressed('KeyI'))) {
+      } else if (this.state === 'inventory' && (this.input.wasPressed(this.settings.keybinds.inventory) || this.input.wasPressed('Escape') || this.invAltPressed())) {
         this.state = 'playing';
         this.ui.closeInventory();
       }
       if (this.state === 'shop' && this.input.wasPressed('Escape')) this.closeShop();
-      if (this.state === 'quest' && (this.input.wasPressed('Escape') || this.input.wasPressed('KeyJ'))) this.toggleQuestLog();
-      if (this.state === 'notices' && (this.input.wasPressed('Escape') || this.input.wasPressed('KeyF'))) { this.state = 'playing'; this.ui.hideAll(); }
+      if (this.state === 'quest' && (this.input.wasPressed('Escape') || this.input.wasPressed(this.settings.keybinds.quests))) this.toggleQuestLog();
+      if (this.state === 'notices' && (this.input.wasPressed('Escape') || this.input.wasPressed(this.settings.keybinds.interact))) { this.state = 'playing'; this.ui.hideAll(); }
       if (this._flirtActive && this.input.wasPressed('Escape')) this.ui.closeFlirt();
-      if (this.state === 'skills' && (this.input.wasPressed('Escape') || this.input.wasPressed('KeyK'))) this.toggleSkills();
+      if (this.state === 'skills' && (this.input.wasPressed('Escape') || this.input.wasPressed(this.settings.keybinds.mastery))) this.toggleSkills();
       if (this.state === 'story' && (this.input.wasPressed('Escape') || this.input.wasPressed('Space') || this.input.wasPressed('Enter'))) {
         this.state = 'playing';
         this.ui.hideAll();
       }
-      if (this.state === 'paused' && this.input.wasPressed('Escape')) this.togglePause(false);
+      if (this.state === 'paused' && (this.input.wasPressed('Escape') || (this.settings.keybinds.pause !== 'Escape' && this.input.wasPressed(this.settings.keybinds.pause)))) this.togglePause(false);
     }
 
     // push-to-talk (V) works in every state while connected
@@ -6269,6 +6463,7 @@ export class Game {
     if (this._loading) { this.renderer.render(this.scene, this.camera); this.input.endFrame(); return; }
     const p = this.player;
     const input = this.input;
+    if (this.run && !this.inTown) { this.run.time += dt; this.lifetime.time += dt; }
 
     // Stuck failsafe (1x/sec): if the hero is embedded in geometry or boxed in
     // on every side (knockback can shove you into a door gap that then seals),
@@ -6312,11 +6507,12 @@ export class Game {
     // input source below so held keys / mouse-look can't fight the walk or spin
     // the hero away from the stairs he's climbing.
     const sceneLocked = !!(this._sceneLock || this._stairScene || this._downStairScene);
+    const kb = this.settings.keybinds;
 
     // ---- input: camera rotation (Q/E or touch rotate buttons) ----
     if (!sceneLocked) {
-      if (input.isDown('KeyQ')) this.camYaw += 2.2 * dt;
-      if (input.isDown('KeyE')) this.camYaw -= 2.2 * dt;
+      if (input.isDown(kb.camLeft)) this.camYaw += 2.2 * dt;
+      if (input.isDown(kb.camRight)) this.camYaw -= 2.2 * dt;
       if (this.touch.rotDir) this.camYaw += this.touch.rotDir * 2.0 * dt;
     }
     // two-thumb twist gesture (accumulated in touch.js): drain the rotation
@@ -6332,16 +6528,16 @@ export class Game {
     }
     // any manual rotation suspends the hallway auto-rotate for a few seconds
     // (and cancels a pending vendor/restore ease) so the camera never fights
-    const manualRot = input.isDown('KeyQ') || input.isDown('KeyE') || this.touch.rotDir !== 0 || twisting;
+    const manualRot = input.isDown(kb.camLeft) || input.isDown(kb.camRight) || this.touch.rotDir !== 0 || twisting;
     if (manualRot) { this._yawManualT = 3; this._yawEase = null; }
     else if (this._yawManualT > 0) this._yawManualT -= dt;
 
     // ---- input: movement (screen-space, rotated into the world by camYaw) ----
     let mx = 0, mz = 0;
-    if (input.isDown('KeyW') || input.isDown('ArrowUp')) mz -= 1;
-    if (input.isDown('KeyS') || input.isDown('ArrowDown')) mz += 1;
-    if (input.isDown('KeyA') || input.isDown('ArrowLeft')) mx -= 1;
-    if (input.isDown('KeyD') || input.isDown('ArrowRight')) mx += 1;
+    if (input.isDown(kb.moveUp) || input.isDown('ArrowUp')) mz -= 1;
+    if (input.isDown(kb.moveDown) || input.isDown('ArrowDown')) mz += 1;
+    if (input.isDown(kb.moveLeft) || input.isDown('ArrowLeft')) mx -= 1;
+    if (input.isDown(kb.moveRight) || input.isDown('ArrowRight')) mx += 1;
     const len = Math.hypot(mx, mz) || 1;
     mx /= len; mz /= len;
     // touch joystick overrides keyboard when engaged
@@ -6421,15 +6617,15 @@ export class Game {
         p.tryBasicAttack(this);
       }
       // Digit1-4 remain keyboard shortcuts for the four ability slots.
-      if (input.wasPressed('Digit1')) p.tryAbility(0, this);
-      if (input.wasPressed('Digit2')) p.tryAbility(1, this);
-      if (input.wasPressed('Digit3')) p.tryAbility(2, this);
-      if (input.wasPressed('Digit4')) p.tryAbility(3, this);
+      if (input.wasPressed(kb.ability1)) p.tryAbility(0, this);
+      if (input.wasPressed(kb.ability2)) p.tryAbility(1, this);
+      if (input.wasPressed(kb.ability3)) p.tryAbility(2, this);
+      if (input.wasPressed(kb.ability4)) p.tryAbility(3, this);
       if (!sceneLocked && input.wasPressed(this.settings.keybinds.dodge)) p.tryDodge(this);
     }
     // (In town, attack input is simply ignored — no weapons drawn, no message.)
     if (input.wasPressed(this.settings.keybinds.potion)) p.drinkPotion(this);
-    if (input.wasPressed(this.settings.keybinds.inventory) || input.wasPressed('KeyI')) {
+    if (input.wasPressed(kb.inventory) || this.invAltPressed()) {
       this.state = 'inventory';
       this.ui.openInventory();
       return;
@@ -6445,7 +6641,7 @@ export class Game {
         if (input.wasPressed(`Digit${i + 1}`)) { this.doInteractIndex(i); return; }
       }
     }
-    if (input.wasPressed('Escape')) { this.togglePause(true); return; }
+    if (input.wasPressed('Escape') || (kb.pause !== 'Escape' && input.wasPressed(kb.pause))) { this.togglePause(true); return; }
 
     // ---- systems ----
     // hit-stop dips only the world sim (wdt); camera, UI, audio and the HUD keep real dt
@@ -6487,6 +6683,7 @@ export class Game {
     this.updateTraps(wdt);
     this.updateDoors();
     this.updateChests();
+    FloorEvents.update(this, wdt);
     this.updateStairs(dt);
     this.updatePits();
     this.updateWallMarks(dt);
@@ -7290,6 +7487,7 @@ export class Game {
   // and first-variant shader work, i.e. stutter. A fixed pool of 14 sprites
   // is recycled instead; overflow steals the oldest live flash.
   spawnImpactFlash(x, y, z, color = 0xfff0d0) {
+    if (this.settings.reduceMotion) return; // flashes off under reduce motion
     if (!this.impactFlashes) this.impactFlashes = [];
     if (!this._flashPool) {
       this._flashPool = [];
@@ -7420,6 +7618,7 @@ export class Game {
       if (!candidate && rp && this.stairsCooldown <= 0 && near(rp.position.x, rp.position.z, 1.9)) {
         candidate = { label: 'Return to Embervale', icon: '🌀', action: () => this.usePortalToTown() };
       }
+      if (!candidate) candidate = FloorEvents.interactable(this);
     }
 
     // ---- TOWN: dungeon portal + tavern door + townsfolk ----

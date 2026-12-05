@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { CLASSES, buildHeroMesh } from './classes.js';
+import { TALENTS, TALENT_LEVELS } from './skills.js';
 import { buildAnimatedHero, skinToneById, hairToneById, eyeColorById, faceShapeById, hairStyleById } from './heroModel.js';
 import { audio } from '../core/audio.js';
 import { itemStatTotals, sanitizeAffixes, validSetId, setBonusTotals } from './loot.js';
@@ -35,6 +36,7 @@ export class Player {
     this.invSize = 12;       // expandable via rare bag drops, max 24
     this.equipped = { weapon: null, helmet: null, chest: null, legs: null, hands: null, trinket: null, offhand: null };
     this.skills = {};        // mastery tree: id -> rank
+    this.talents = {};       // ability talents: ability id -> chosen talent id (see skills.js TALENTS)
 
     this.pos = new THREE.Vector3();
     this.aimAngle = 0;
@@ -117,6 +119,53 @@ export class Player {
     this.skills[id] = this.skillRank(id) + 1;
     this.recompute();
     return true;
+  }
+
+  // ---- ability talents ----
+  // Chosen talent id for an ability, or '' when none is chosen or the hero has
+  // not reached the unlock level yet (so exec() branches stay a plain string
+  // compare, no allocation).
+  talentFor(abilityId) {
+    const id = this.talents[abilityId];
+    if (!id) return '';
+    const idx = this.classDef.abilities.findIndex((a) => a.id === abilityId);
+    return idx >= 0 && this.level >= TALENT_LEVELS[idx] ? id : '';
+  }
+  // Gold to swap a standing pick, in town only. The first pick is free.
+  talentChangeCost() { return 25 * this.level; }
+  // UI data: one row per ability in class order (the Mastery screen shows 4).
+  talentView() {
+    const tbl = TALENTS[this.classId] || {};
+    return this.classDef.abilities.map((ab, slot) => ({
+      slot, abilityId: ab.id, abilityName: ab.name, icon: ab.icon,
+      unlockLevel: TALENT_LEVELS[slot], locked: this.level < TALENT_LEVELS[slot],
+      chosen: this.talents[ab.id] || null,
+      changeCost: this.talents[ab.id] ? this.talentChangeCost() : 0,
+      choices: (tbl[ab.id] || []).map((t) => ({ id: t.id, name: t.name, desc: t.desc })),
+    }));
+  }
+  // The single choose/respec entry point. slot = ability index in class order
+  // (0-3, same as talentView().slot); id = a talent id, or null to clear.
+  // Returns { ok, reason?, cost? }. First pick free; changing or clearing costs
+  // gold and needs the hero in town.
+  chooseTalent(slot, id, game) {
+    const ab = this.classDef.abilities[slot];
+    if (!ab) return { ok: false, reason: 'bad slot' };
+    if (this.level < TALENT_LEVELS[slot]) return { ok: false, reason: `unlocks at level ${TALENT_LEVELS[slot]}` };
+    const choices = (TALENTS[this.classId] || {})[ab.id] || [];
+    if (id !== null && !choices.some((c) => c.id === id)) return { ok: false, reason: 'unknown talent' };
+    const cur = this.talents[ab.id] || null;
+    if (cur === id) return { ok: true, cost: 0 };
+    let cost = 0;
+    if (cur) {
+      if (!game || !game.inTown) return { ok: false, reason: 'respec only in town' };
+      cost = this.talentChangeCost();
+      if (this.gold < cost) return { ok: false, reason: 'not enough gold', cost };
+    }
+    this.gold -= cost;
+    if (id === null) delete this.talents[ab.id]; else this.talents[ab.id] = id;
+    if (game && game.requestSave) game.requestSave();
+    return { ok: true, cost };
   }
 
   // ---- derived stats: class base + level growth + gear ----
@@ -245,6 +294,7 @@ export class Player {
       radius: opts.radius,
       perTick: opts.perTick,
       knockback: opts.knockback || 0,
+      finale: opts.finale || null, // { radius, damage, knockback } shockwave when the spin ends
     };
     audio.startWhirl();
   }
@@ -289,18 +339,30 @@ export class Player {
     // the portal ring is a safe zone — no damage while standing inside it
     if (game.inSafeZone && game.inSafeZone(this.pos)) return;
     let mult = 1 - this.armor;
-    for (const b of this.buffs) if (b.damageTakenMult) mult *= b.damageTakenMult;
+    let reflect = 0;
+    for (const b of this.buffs) { if (b.damageTakenMult) mult *= b.damageTakenMult; if (b.reflect) reflect = b.reflect; }
     // Offhand block-chance proc: a successful block cuts the hit sharply
     // (partial, not a full negate, so it stays a bonus rather than immunity).
     const blocked = this.blockChance > 0 && Math.random() < this.blockChance;
     if (blocked) mult *= 0.4;
     const final = Math.max(1, Math.round(amount * mult));
+    const hp0 = this.hp;
     this.hp -= final;
+    if (game.player === this) game.statAdd('taken', Math.min(final, hp0)); // run stats (TODO 1018)
     audio.classHurt(this.classId); // per-class vocal grunt (throttled internally)
     game.ui.floaters.spawn(this.pos, blocked ? `-${final} (blocked)` : `-${final}`, 'player-dmg');
     game.particles.burst(this.pos.x, 1.0, this.pos.z, 10, 0xd94a4a, { speed: 3.5, life: 0.35, size: 0.11 });
     game.shake(0.25);
     this.invulnTimer = 0.25;
+    // Retribution talent: throw the raw hit back at everything close
+    if (reflect > 0) {
+      const back = amount * reflect;
+      for (const e of game.enemies) {
+        if (e.dead) continue;
+        if (Math.hypot(e.pos.x - this.pos.x, e.pos.z - this.pos.z) < 3.2 + (e.radius || 0)) game.damageEnemy(e, back, { silent: true });
+      }
+      game.particles.ring(this.pos.x, 0.6, this.pos.z, 3.2, 0xffd890);
+    }
     // Offhand thorns proc: a small burst of damage to whatever's nearby when
     // hit. No single-target attacker ref is threaded through every damage
     // path in this codebase (AoE splash has none), so this reads as "reflect"
@@ -319,6 +381,7 @@ export class Player {
       audio.stopWhirl();
       if (this.anim) this.anim.playDeath();
       audio.play('player_death');
+      if (game.player === this) game.recordKiller(final, this);
       game.onPlayerDeath();
     }
   }
@@ -333,6 +396,7 @@ export class Player {
   drinkPotion(game) {
     if (this.potions <= 0 || this.hp >= this.maxHp) return false;
     this.potions--;
+    if (game.player === this) game.statAdd('potions', 1);
     this._lastPotionAt = performance.now();
     audio.play('potion_drink');
     this.heal(Math.round(this.maxHp * 0.45 * (1 + 0.08 * this.skillRank('alchemy'))), game);
@@ -509,6 +573,11 @@ export class Player {
       if (w.t <= 0) {
         this.whirl = null;
         audio.stopWhirl();
+        if (w.finale) {
+          game.aoeDamage(this.pos.x, this.pos.z, w.finale.radius, w.finale.damage, { source: 'player', knockback: w.finale.knockback });
+          game.particles.ring(this.pos.x, 0.5, this.pos.z, w.finale.radius, 0xffe0a0);
+          game.shake(0.4);
+        }
       }
     }
 
@@ -521,6 +590,14 @@ export class Player {
       // B5: same mover check plain walking uses, so a dash cannot pass a mover
       if (game.isWalkable(nx, this.pos.z, 0.35) && !game.moverBlocks(nx, this.pos.z, this.pos.x, this.pos.z)) this.pos.x = nx;
       if (game.isWalkable(this.pos.x, nz, 0.35) && !game.moverBlocks(this.pos.x, nz, this.pos.x, this.pos.z)) this.pos.z = nz;
+      if (d.trail) {
+        // Ember Wake: drop a burning patch every few units travelled (event, not per-frame)
+        d.trailAcc += step;
+        if (d.trailAcc >= 2) {
+          d.trailAcc = 0;
+          game.addZone({ x: this.pos.x, z: this.pos.z, radius: 1.5, duration: 3, tick: 0.4, dps: d.trail, friendly: true, color: 0xff7a2a, spark: true });
+        }
+      }
       if (d.damageMult) {
         // charge: damage enemies we pass through
         for (const e of game.enemies) {
@@ -530,6 +607,8 @@ export class Player {
             d.hitSet.add(e);
             game.damageEnemy(e, this.damage * d.damageMult, { knockback: d.knockback, kbFrom: this.pos });
             audio.play('sword_hit', { pos: e.pos });
+            // Bloodrush: a kill with the charge refunds its cooldown
+            if (d.resetOnKill && e.dead) { this.abilityCds[0] = 0; d.resetOnKill = false; game.particles.ring(this.pos.x, 0.5, this.pos.z, 2, 0xff4a4a); }
           }
         }
       }
@@ -710,6 +789,7 @@ export class Player {
       invSize: this.invSize,
       equipped: this.equipped,
       skills: this.skills,
+      talents: this.talents,
       abilityOrder: this.abilityOrder,
       gender: this.gender,
       skinTone: this.skinTone,
@@ -773,6 +853,17 @@ export class Player {
       }
     }
     p.skills = skills;
+    // Talents: keep only ids that exist for this class's ability at an unlocked
+    // level; anything unknown or forged is dropped.
+    const talents = {};
+    if (data.talents && typeof data.talents === 'object') {
+      const tbl = TALENTS[classId] || {};
+      p.classDef.abilities.forEach((ab, i) => {
+        const id = data.talents[ab.id];
+        if (typeof id === 'string' && p.level >= TALENT_LEVELS[i] && (tbl[ab.id] || []).some((c) => c.id === id)) talents[ab.id] = id;
+      });
+    }
+    p.talents = talents;
     // abilityOrder must be a genuine permutation of 0-3, else reset to identity
     // (a hand-edited or corrupt save could otherwise point two slots at the
     // same ability, or leave one unreachable).

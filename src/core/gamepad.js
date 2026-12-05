@@ -142,16 +142,16 @@ export class GamepadInput {
     else if (this.ownRight) { inp.mouse.rightDown = false; this.ownRight = false; }
 
     // One-shot buttons become key presses so game.js treats them as keyboard.
-    if (this._edge(B_X)) this._press('Digit1');
-    if (this._edge(B_Y)) this._press('Digit2');
-    if (this._edge(B_LB)) this._press('Digit3');
-    if (this._edge(B_RB)) this._press('Digit4');
+    if (this._edge(B_X)) this._press(kb.ability1);
+    if (this._edge(B_Y)) this._press(kb.ability2);
+    if (this._edge(B_LB)) this._press(kb.ability3);
+    if (this._edge(B_RB)) this._press(kb.ability4);
     if (this._edge(B_A)) this._press(kb.interact);
     if (this._edge(B_B)) this._press(kb.dodge); // universal dodge (Space by default)
     if (this._edge(B_UP)) this._press(kb.potion);
     if (this._edge(B_LEFT)) this._press(kb.quests);
     if (this._edge(B_RIGHT)) this._press(kb.mastery);
-    if (this._edge(B_BACK)) this._press('KeyI');
+    if (this._edge(B_BACK)) this._press(kb.inventory);
     if (this._edge(B_START)) this._press('Escape');
     // D-pad down = push-to-talk, level like the key
     if (cur[B_DOWN] && !this.talkHeld) { this.talkHeld = kb.talk; inp.keys.add(kb.talk); }
@@ -243,7 +243,7 @@ export class GamepadInput {
 
     const wantA = this._edge(B_A), wantB = this._edge(B_B), wantStart = this._edge(B_START);
     if (wantStart) this._press('Escape');
-    if (this._edge(B_BACK)) this._press('KeyI');
+    if (this._edge(B_BACK)) this._press(this.input.game?.settings?.keybinds?.inventory || 'Tab');
 
     // enter a menu: put focus on the first control once an overlay has painted
     if (!step && !wantA && !wantB && this.focusTries < 30) {

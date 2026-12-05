@@ -172,7 +172,7 @@ export class UI {
     if (this._emberRaf) return;
     const canvas = $('title-embers');
     if (!canvas) return;
-    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (this.game.settings.reduceMotion) return;
     const ctx = canvas.getContext('2d');
     const resize = () => {
       canvas.width = Math.max(1, canvas.clientWidth) * (window.devicePixelRatio || 1);
@@ -511,6 +511,9 @@ export class UI {
     };
     $('btn-mp-back').onclick = () => this.show('title');
     $('btn-saves-back').onclick = () => { this.game.leaveMultiplayerLobby(); this.show('title'); };
+    const impFile = $('import-hero-file');
+    $('btn-import-hero').onclick = () => { impFile.value = ''; impFile.click(); };
+    impFile.onchange = () => this.importHeroFile(impFile.files[0]);
     $('btn-new-character').onclick = async () => {
       if (!SaveManager.canCreate()) {
         $('saves-list').firstChild?.scrollIntoView();
@@ -983,8 +986,13 @@ export class UI {
           <div class="save-name">${cls ? cls.name : p.classId} — Level ${p.level}</div>
           <div class="save-sub">Floor ${slot.data.floor || 1} · ${p.gold}g · ${ago}</div>
         </span>
+        <button class="save-export" title="Export hero" aria-label="Export hero">${svgIcon('download')}</button>
         <button class="save-del" title="Delete hero">✕</button>
       `;
+      row.querySelector('.save-export').onclick = (e) => {
+        e.stopPropagation();
+        this.exportHero(slot);
+      };
       row.querySelector('.save-del').onclick = async (e) => {
         e.stopPropagation();
         const ok = await this.confirmModal({
@@ -1003,6 +1011,48 @@ export class UI {
       };
       wrap.appendChild(row);
     }
+  }
+
+  // Download one hero as emberdeep-<class>-lv<level>-<date>.json (Blob + a
+  // temporary anchor). Heroes carry no per-slot name, so the class names it.
+  exportHero(slot) {
+    const p = slot.data.player;
+    const cls = (CLASSES[p.classId]?.name || p.classId || 'hero').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const date = new Date().toISOString().slice(0, 10);
+    const blob = new Blob([JSON.stringify(SaveManager.exportEnvelope(slot), null, 1)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = `emberdeep-${cls}-lv${p.level}-${date}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+
+  // Import a hero file: strict parse, sanitize through the game's own load
+  // path, then a fresh slot (or a themed replace/keep-both choice when the
+  // file's slot id already exists). Failures show one plain line.
+  async importHeroFile(file) {
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) { this.renderSaves('That file is too large (2 MB max).'); return; }
+    let text;
+    try { text = await file.text(); } catch { this.renderSaves('That file could not be read.'); return; }
+    const res = SaveManager.parseImport(text);
+    if (!res.ok) { this.renderSaves(res.error); return; }
+    let data;
+    try { data = this.game.sanitizeImportedHero(res.data); } catch { this.renderSaves('That hero file is damaged.'); return; }
+    let id = null;
+    if (res.slotId && SaveManager.loadSlot(res.slotId)) {
+      const replace = await this.confirmModal({
+        title: 'Hero already exists', message: 'A hero from this file is already in your roster. Replace it, or keep both?',
+        confirmText: 'Replace', cancelText: 'Keep both', danger: true,
+      });
+      if (replace) id = res.slotId;
+    }
+    if (!id) {
+      if (!SaveManager.canCreate()) { this.renderSaves('Roster full (8). Delete a hero first.'); return; }
+      id = SaveManager.newSlotId();
+    }
+    SaveManager.saveSlot(id, data);
+    this.renderSaves('Hero imported.');
   }
 
   // ---------- notice board ----------
@@ -1038,14 +1088,15 @@ export class UI {
   }
 
   // ---------- mastery tree ----------
-  openSkills() {
+  openSkills(note = '') {
     const p = this.game.player;
     const pts = p.skillPoints();
     $('skills-points').innerHTML = pts > 0
-      ? `<b>${pts}</b> point${pts === 1 ? '' : 's'} to spend — one earned per level`
-      : 'No points to spend — level up to earn more';
+      ? `<b>${pts}</b> point${pts === 1 ? '' : 's'} to spend, one earned per level`
+      : 'No points to spend. Level up to earn more.';
     const grid = $('skills-grid');
     grid.innerHTML = '';
+    this.renderTalents(grid, note);
     let branch = '', groupEl = null;
     for (const sk of SKILLS) {
       if (sk.branch !== branch) {
@@ -1075,6 +1126,56 @@ export class UI {
       groupEl.appendChild(row);
     }
     this.show('skills');
+  }
+
+  // Ability talents (TODO 1017): one row per hotbar ability, two exclusive
+  // choices. The first pick is free; changing one costs gold and only works in
+  // town, so outside town a standing pick's sibling is shown but disabled.
+  renderTalents(grid, note) {
+    const p = this.game.player;
+    const rows = p.talentView();
+    if (!rows.length) return;
+    const sec = document.createElement('div');
+    sec.className = 'talent-section';
+    const cost = p.talentChangeCost();
+    const rule = this.game.inTown
+      ? `First pick is free. Changing a pick costs ${cost} gold.`
+      : `First pick is free. Change a pick in town for ${cost} gold.`;
+    sec.innerHTML = `<div class="skills-branch">Ability talents</div><p class="talent-rule">${rule}</p>`;
+    const msg = document.createElement('p');
+    msg.className = 'talent-note';
+    msg.setAttribute('role', 'status');
+    msg.textContent = note;
+    for (const r of rows) {
+      const row = document.createElement('div');
+      row.className = `talent-row${r.locked ? ' locked' : ''}`;
+      const state = r.locked ? `Unlocks at level ${r.unlockLevel}` : r.chosen ? 'Chosen' : 'Pick one';
+      row.innerHTML = `
+        <div class="talent-ability">
+          <span class="skill-icon">${svgIcon(r.icon) || ''}</span>
+          <span class="skill-name">${r.abilityName}</span>
+          <span class="talent-state">${state}</span>
+        </div>
+        <div class="talent-choices"></div>`;
+      const box = row.querySelector('.talent-choices');
+      for (const c of r.choices) {
+        const b = document.createElement('button');
+        const chosen = r.chosen === c.id;
+        b.className = `talent-choice${chosen ? ' chosen' : ''}`;
+        b.disabled = r.locked || chosen || (!!r.chosen && !this.game.inTown);
+        b.setAttribute('aria-pressed', chosen ? 'true' : 'false');
+        b.innerHTML = `<span class="talent-name">${c.name}</span><span class="talent-desc">${c.desc}</span>`
+          + (r.chosen && !chosen && this.game.inTown ? `<span class="talent-cost">${r.changeCost} gold</span>` : '');
+        b.onclick = () => {
+          const reason = this.game.chooseTalent(r.slot, c.id);
+          if (reason) msg.textContent = reason.charAt(0).toUpperCase() + reason.slice(1) + '.';
+        };
+        box.appendChild(b);
+      }
+      sec.appendChild(row);
+    }
+    sec.appendChild(msg);
+    grid.appendChild(sec);
   }
 
   // ---------- quest log ----------
@@ -1443,6 +1544,27 @@ export class UI {
     shake.checked = s.screenShake;
     shake.onchange = () => { s.screenShake = shake.checked; this.game.saveSettings(); };
 
+    // accessibility (TODO 1019): every control persists in the settings object
+    const rm = $('set-reduce-motion');
+    rm.checked = !!s.reduceMotion;
+    rm.onchange = () => {
+      s.reduceMotion = rm.checked;
+      if (rm.checked) this.stopTitleEmbers(); else if (this.screens.title?.classList.contains('visible')) this.startTitleEmbers();
+      this.game.applyAccessibility(); this.game.saveSettings();
+    };
+    const cb = $('set-cb-rarity');
+    cb.checked = !!s.cbRarity;
+    cb.onchange = () => { s.cbRarity = cb.checked; this.game.applyAccessibility(); this.game.saveSettings(); };
+    const ts = $('set-textsize');
+    ts.value = String(s.textSize || 100);
+    ts.onchange = () => { s.textSize = Number(ts.value) || 100; this.game.applyAccessibility(); this.game.saveSettings(); };
+    this._syncTextSize = this.enhanceSegSlider('set-textsize');
+    $('btn-keybinds-reset').onclick = () => {
+      this.game.resetKeybinds();
+      this.renderKeybinds('Key bindings reset to defaults.');
+      this.refreshHotkeyChips();
+    };
+
     // Ability hotkey hint chips (861): desktop-only preference; touch layouts
     // hide them unconditionally via body.touch-mode CSS.
     const hotkeys = $('set-hotkeys');
@@ -1704,11 +1826,17 @@ export class UI {
     return code;
   }
 
-  renderKeybinds() {
+  renderKeybinds(note = '') {
     const wrap = $('keybinds');
     if (!wrap) return;
     const binds = this.game.settings.keybinds;
-    const labels = { interact: 'Interact', potion: 'Drink Potion', talk: 'Push-to-Talk', inventory: 'Inventory', quests: 'Quest Log', mastery: 'Mastery', dodge: 'Dodge' };
+    const labels = {
+      moveUp: 'Move Up', moveDown: 'Move Down', moveLeft: 'Move Left', moveRight: 'Move Right',
+      ability1: 'Ability 1', ability2: 'Ability 2', ability3: 'Ability 3', ability4: 'Ability 4',
+      potion: 'Drink Potion', dodge: 'Dodge', interact: 'Interact', talk: 'Push-to-Talk',
+      inventory: 'Inventory', quests: 'Quest Log', mastery: 'Mastery',
+      camLeft: 'Rotate Camera Left', camRight: 'Rotate Camera Right', pause: 'Pause',
+    };
     wrap.innerHTML = '';
     for (const [action, label] of Object.entries(labels)) {
       const row = document.createElement('div');
@@ -1721,14 +1849,33 @@ export class UI {
         const onKey = (e) => {
           e.preventDefault(); e.stopPropagation();
           window.removeEventListener('keydown', onKey, true);
-          if (e.code !== 'Escape') { binds[action] = e.code; this.game.saveSettings(); }
+          let msg = '';
+          if (e.code !== 'Escape' && e.code !== binds[action]) {
+            const other = this.game.setKeybind(action, e.code);
+            msg = other
+              ? `${this.keyLabel(e.code)} was on ${labels[other]}, so ${labels[other]} now uses ${this.keyLabel(binds[other])}.`
+              : `${label} is now ${this.keyLabel(e.code)}.`;
+            this.refreshHotkeyChips();
+          }
           btn.classList.remove('listening');
-          this.renderKeybinds();
+          this.renderKeybinds(msg);
         };
         window.addEventListener('keydown', onKey, true);
       };
       wrap.appendChild(row);
     }
+    const n = $('keybind-note');
+    if (n) { n.textContent = note; n.classList.toggle('hidden', !note); }
+  }
+
+  // Re-label the HUD hotkey chips after a rebind (ability slots + potion).
+  refreshHotkeyChips() {
+    const kb = this.game.settings.keybinds;
+    document.querySelectorAll('.act-ability .act-key').forEach((el) => {
+      const m = /act-slot-(\d)/.exec(el.closest('.act-ability')?.className || '');
+      if (m) el.textContent = this.keyLabel(kb['ability' + (Number(m[1]) + 1)]);
+    });
+    document.querySelectorAll('.act-potion .act-key').forEach((el) => { el.textContent = this.keyLabel(kb.potion); });
   }
 
   // ---------- multiplayer text chat ----------
@@ -1916,8 +2063,8 @@ export class UI {
     if (!$('subtitle').classList.contains('hidden')) { setHidden(el, true); return; }
     // Show a device-appropriate action hint: the F key on desktop, "Tap" on
     // touch devices (the whole pill is tappable there).
-    const hint = isTouchDevice() ? 'Tap' : 'F';
-    setHtml(el, `${candidate.icon} ${candidate.label} <span class="key-chip">${hint}</span>`);
+    const hint = isTouchDevice() ? 'Tap' : this.keyLabel(this.game.settings.keybinds.interact);
+    setHtml(el, `${candidate.icon ? candidate.icon + " " : ""}${candidate.label} <span class="key-chip">${hint}</span>`);
     setHidden(el, false);
   }
 
@@ -1940,7 +2087,7 @@ export class UI {
       options.forEach((o, i) => {
         const b = document.createElement('button');
         b.className = 'interact-opt';
-        const chip = touch ? 'Tap' : (i === 0 ? 'F' : String(i + 1));
+        const chip = touch ? 'Tap' : (i === 0 ? this.keyLabel(this.game.settings.keybinds.interact) : String(i + 1));
         b.innerHTML = `${o.icon} ${o.label} <span class="key-chip">${chip}</span>`;
         b.onclick = () => this.game.doInteractIndex(i);
         el.appendChild(b);
@@ -1995,6 +2142,10 @@ export class UI {
     $('set-quality').value = s.quality;
     this._syncQualitySelect?.();
     $('set-shake').checked = s.screenShake;
+    $('set-reduce-motion').checked = !!s.reduceMotion;
+    $('set-cb-rarity').checked = !!s.cbRarity;
+    $('set-textsize').value = String(s.textSize || 100);
+    this._syncTextSize?.();
     const cn = $('set-charname');
     if (cn) cn.value = localStorage.getItem('emberdeep-name-v1') || '';
     this._syncAiVoiceToggles?.();
@@ -2073,7 +2224,7 @@ export class UI {
     // game.js), and the tooltip carries the full name/cost/desc for mouse hover.
     order.forEach((abIndex, i) => {
       const ab = player.classDef.abilities[abIndex];
-      const b = this._makeActionButton(i, i + 1, svgIcon(ab.icon), `act-ability act-slot-${i}`);
+      const b = this._makeActionButton(i, this.keyLabel(this.game.settings.keybinds['ability' + (i + 1)]), svgIcon(ab.icon), `act-ability act-slot-${i}`);
       b.iconKey = ab.icon;
       b.el.title = `${ab.name} (${ab.cost} ${player.classDef.resource.name}): ${ab.desc} [${i + 1}]`;
       bar.appendChild(b.el);
@@ -2750,10 +2901,50 @@ export class UI {
     this._bannerT = setTimeout(() => b.classList.add('hidden'), 2700);
   }
 
-  showGameOver(floor) {
+  showGameOver(floor, run, life) {
     $('gameover-text').textContent =
-      `The dungeon claims another hero on floor ${floor}. Your strength endures — rise and try again.`;
+      `The dungeon claims another hero on floor ${floor}. Your strength endures. Rise and try again.`;
+    this.renderRecap(run, life);
     this.show('gameover');
+  }
+
+  // Death recap (TODO 1018): who killed you, then this run's numbers and the
+  // hero's lifetime totals as label-over-value cells.
+  renderRecap(run, life) {
+    const wrap = $('gameover-recap');
+    if (!wrap) return;
+    const fmt = (n) => Math.round(n).toLocaleString('en-US');
+    const clock = (sec) => {
+      const t = Math.max(0, Math.floor(sec)), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), x = t % 60;
+      return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(x).padStart(2, '0')}` : `${m}:${String(x).padStart(2, '0')}`;
+    };
+    const kind = { melee: 'melee hit', ranged: 'ranged hit', blast: 'blast' };
+    const cell = (label, val) => `<div class="recap-cell"><span class="recap-label">${label}</span><span class="recap-val">${val}</span></div>`;
+    const k = run.killer;
+    const killer = k
+      ? `Killed by <b>${k.name}</b> (${kind[k.kind] || 'hit'} for ${fmt(k.dmg)})`
+      : 'Killed by an unseen foe';
+    wrap.innerHTML = `
+      <div class="recap-killer">${killer}</div>
+      <h4>This run</h4>
+      <div class="recap-grid">
+        ${cell('Time in dungeon', clock(run.time))}
+        ${cell('Deepest floor', fmt(run.deepest))}
+        ${cell('Floors cleared', fmt(run.floors))}
+        ${cell('Enemies killed', fmt(run.kills))}
+        ${cell('Elites killed', fmt(run.elites))}
+        ${cell('Damage dealt', fmt(run.dealt))}
+        ${cell('Damage taken', fmt(run.taken))}
+        ${cell('Gold earned', fmt(run.gold))}
+        ${cell('Potions used', fmt(run.potions))}
+      </div>
+      <h4>All runs</h4>
+      <div class="recap-grid">
+        ${cell('Runs', fmt(life.runs))}
+        ${cell('Deepest floor', fmt(life.deepest))}
+        ${cell('Time in dungeon', clock(life.time))}
+        ${cell('Enemies killed', fmt(life.kills))}
+      </div>`;
   }
 
   showVictory(stats) {

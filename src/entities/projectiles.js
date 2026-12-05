@@ -120,6 +120,11 @@ export class ProjectileSystem {
     p.hitSound = opts.hitSound || null;
     p.owner = opts.owner || null; // vampiric shooter, healed on hit
     p.life = opts.life ?? 2.5;
+    // Talent hooks: onImpact(x, z, game) fires once on a real hit (enemy or wall,
+    // not on timeout); pierce lets a friendly shot pass through that many enemies.
+    p.onImpact = opts.onImpact || null;
+    p.hitsLeft = opts.pierce || 0;
+    if (p.hitsLeft > 0) { if (!p.hits) p.hits = []; p.hits.length = 0; }
     p.arrow = !!opts.arrow;
     // Fireball-style core: faceted flickering orb + flame trail. Triggered by
     // aoe (only the mage's Fireball spawns with one), never overridden by an
@@ -261,6 +266,13 @@ export class ProjectileSystem {
           }
           const cx = px0 + sdx * tt - e.pos.x, cz = pz0 + sdz * tt - e.pos.z;
           if (cx * cx + cz * cz < rr * rr) {
+            if (p.hitsLeft > 0 && !p.aoe) {
+              if (p.hits.includes(e)) continue; // already pierced this one
+              p.hits.push(e); p.hitsLeft--;
+              game.damageEnemy(e, p.damage, { status: p.status });
+              game.particles.burst(e.pos.x, 0.9, e.pos.z, 6, coreColor, { speed: 3, life: 0.25, size: 0.09 });
+              continue;
+            }
             hit = true;
             if (p.aoe) {
               game.aoeDamage(p.x, p.z, p.aoe, p.damage, { source: 'player', status: p.status });
@@ -298,6 +310,7 @@ export class ProjectileSystem {
 
       if (hit || p.life <= 0) {
         if (hit && p.hitSound) audio.play(p.hitSound, { pos: { x: p.x, z: p.z }, volume: 0.8 });
+        if (hit && p.onImpact) { const cb = p.onImpact; p.onImpact = null; cb(p.x, p.z, game); }
         if (hit && p.aoe && !p.friendly) {
           game.particles.burst(p.x, 0.9, p.z, 18, 0xff6a3a, { speed: 4, life: 0.5 });
         }

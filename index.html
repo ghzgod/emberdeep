@@ -41,6 +41,8 @@
       <div id="saves-list"></div>
       <div class="menu-buttons">
         <button id="btn-new-character" class="menu-btn">New Character</button>
+        <button id="btn-import-hero" class="menu-btn" type="button">Import Hero</button>
+        <input type="file" id="import-hero-file" accept=".json,application/json" hidden>
         <button id="btn-delete-all" class="menu-btn danger">Delete All Characters</button>
         <button id="btn-saves-back" class="menu-btn">Back</button>
       </div>
@@ -432,6 +434,17 @@
           </span>
         </label>
         <label>Screen Shake <span class="toggle"><input type="checkbox" id="set-shake" checked><span class="toggle-track"><span class="toggle-knob"></span></span></span></label>
+        <label>Reduce Motion <span class="toggle"><input type="checkbox" id="set-reduce-motion"><span class="toggle-track"><span class="toggle-knob"></span></span></span></label>
+        <label>Colorblind-safe Rarity Colors <span class="toggle"><input type="checkbox" id="set-cb-rarity"><span class="toggle-track"><span class="toggle-knob"></span></span></span></label>
+        <label>Text Size
+          <span class="segslider" id="seg-set-textsize">
+            <select id="set-textsize" class="seg-native">
+              <option value="100" selected data-short="100%">100%</option>
+              <option value="115" data-short="115%">115%</option>
+              <option value="130" data-short="130%">130%</option>
+            </select>
+          </span>
+        </label>
         <label class="desktop-only-row">Hotkey Hints <span class="toggle"><input type="checkbox" id="set-hotkeys" checked><span class="toggle-track"><span class="toggle-knob"></span></span></span></label>
         <label class="desktop-only-row">Mouse Attack (desktop) <span class="toggle"><input type="checkbox" id="set-mouse-attack" checked><span class="toggle-track"><span class="toggle-knob"></span></span></span></label>
         <!-- ONE toggle for the heavy on-device extras (882): the old In-Game AI /
@@ -462,6 +475,8 @@
         <div id="mic-test-row" class="hidden"><button id="btn-mic-test" class="menu-btn small">Test mic (hear yourself)</button></div>
         <div class="keybind-header desktop-only-row">Key Bindings <span class="hint">(desktop)</span></div>
         <div id="keybinds" class="desktop-only-row"></div>
+        <p id="keybind-note" class="hint desktop-only-row hidden"></p>
+        <div class="desktop-only-row"><button id="btn-keybinds-reset" class="menu-btn small" type="button">Reset to Defaults</button></div>
       </div>
       <div class="menu-buttons"><button id="btn-settings-back" class="menu-btn">Back</button></div>
     </div>
@@ -482,6 +497,7 @@
     <div id="gameover-screen" class="overlay">
       <h2 class="screen-heading death">You Have Fallen</h2>
       <p id="gameover-text"></p>
+      <div id="gameover-recap"></div>
       <div class="menu-buttons">
         <button id="btn-respawn" class="menu-btn">Rise Again</button>
         <button id="btn-gameover-title" class="menu-btn small">Quit to Title</button>

@@ -58,7 +58,13 @@ export const CLASSES = {
         desc: 'Dash forward, damaging and knocking back everything in your path.',
         exec(game, p) {
           audio.play('charge');
-          p.startDash(14, 0.22, { damageMult: 1.4, knockback: 9 });
+          const t = p.talentFor('charge');
+          p.startDash(14, 0.22, {
+            damageMult: 1.4, knockback: 9,
+            // Ember Wake: dps for the burning trail patches (dash hook in player.js)
+            trail: t === 'charge_wake' ? p.damage * 1.2 : 0, trailAcc: 0,
+            resetOnKill: t === 'charge_rush',
+          });
         },
       },
       {
@@ -66,8 +72,16 @@ export const CLASSES = {
         desc: 'Raise your shield: 70% less damage taken for 3 seconds.',
         exec(game, p) {
           audio.play('shield_block');
-          p.addBuff({ id: 'block', duration: 3, damageTakenMult: 0.3 });
+          const t = p.talentFor('shield_block');
+          // Retribution: `reflect` is read in Player.takeDamage
+          p.addBuff({ id: 'block', duration: 3, damageTakenMult: 0.3, reflect: t === 'bulwark_retort' ? 1.2 : 0 });
           game.particles.burst(p.pos.x, 1, p.pos.z, 14, 0x8ab4ff, { speed: 2, life: 0.5 });
+          if (t === 'bulwark_bash') {
+            game.aoeDamage(p.pos.x, p.pos.z, 3.2, p.damage * 1.6, { source: 'player', knockback: 6 });
+            game.stunEnemiesNear(p.pos.x, p.pos.z, 3.2, 1.6);
+            game.particles.ring(p.pos.x, 0.8, p.pos.z, 3.2, 0x8ab4ff);
+            game.shake(0.3);
+          }
         },
       },
       {
@@ -76,8 +90,16 @@ export const CLASSES = {
         exec(game, p) {
           audio.play('war_cry', { pos: p.pos, gender: p.gender });
           p.addBuff({ id: 'warcry', duration: 6, damageMult: 1.5 });
-          game.stunEnemiesNear(p.pos.x, p.pos.z, 5, 1.2);
-          game.particles.ring(p.pos.x, 1.2, p.pos.z, 5, 0xffb04a);
+          const t = p.talentFor('war_cry');
+          if (t === 'warcry_rally') {
+            p.heal(Math.round(p.maxHp * 0.2), game);
+            p.resource = Math.min(p.maxResource, p.resource + p.maxResource * 0.4);
+          } else {
+            const reach = t === 'warcry_roar' ? 8 : 5;
+            game.stunEnemiesNear(p.pos.x, p.pos.z, reach, t === 'warcry_roar' ? 2.5 : 1.2);
+            game.particles.ring(p.pos.x, 1.2, p.pos.z, reach, 0xffb04a);
+          }
+          game.particles.ring(p.pos.x, 1.2, p.pos.z, 3, 0xffb04a);
           game.shake(0.35);
         },
       },
@@ -94,7 +116,13 @@ export const CLASSES = {
           const duration = 3.0;
           const tick = 0.2;
           const perTick = p.damage * 1.8 * (tick / duration) * 3; // ~total 3x the old burst over 3s
-          p.startWhirl({ duration, tick, radius: 3.2, perTick, knockback: 3 });
+          const t = p.talentFor('whirlwind');
+          // Vortex: negative knockback pulls toward the hero (damageEnemy pushes away from kbFrom)
+          p.startWhirl({
+            duration, tick, radius: t === 'whirl_vortex' ? 3.8 : 3.2, perTick,
+            knockback: t === 'whirl_vortex' ? -3 : 3,
+            finale: t === 'whirl_finale' ? { radius: 5.5, damage: perTick * 8, knockback: 9 } : null,
+          });
           game.particles.ring(p.pos.x, 0.6, p.pos.z, 3.2, 0xdadfff);
         },
       },
@@ -116,7 +144,34 @@ export const CLASSES = {
         desc: 'Hurl a blazing orb that explodes and sets enemies on fire.',
         exec(game, p) {
           audio.play('fireball_cast');
+          const t = p.talentFor('fireball');
+          let onImpact = null;
+          if (t === 'fireball_split') {
+            // Three smaller fireballs fly out from the impact, one roughly forward.
+            // Children carry no onImpact, so they never split again.
+            const base = Math.atan2(p.aimDir.z, p.aimDir.x) + 0.5;
+            onImpact = (x, z, g) => {
+              for (let i = 0; i < 3; i++) {
+                const a = base + i * 2.094;
+                const dx = Math.cos(a), dz = Math.sin(a);
+                g.spawnProjectile({
+                  x: x + dx * 0.8, z: z + dz * 0.8, dir: { x: dx, z: dz }, speed: 11, radius: 0.3,
+                  damage: p.damage * 1.0, friendly: true, color: 0xff8a3a, size: 0.2, life: 0.6,
+                  aoe: 1.4, status: { burn: { dps: p.damage * 0.3, duration: 2 } },
+                  hitSound: 'explosion', trail: 0xff8a3a,
+                });
+              }
+            };
+          } else if (t === 'fireball_pyre') {
+            onImpact = (x, z, g) => {
+              g.addZone({
+                x, z, radius: 2.6, duration: 4, tick: 0.5, dps: p.damage * 1.1, friendly: true,
+                color: 0xff5a1a, spark: true, status: { burn: { dps: p.damage * 0.4, duration: 2 } },
+              });
+            };
+          }
           game.spawnProjectile({
+            onImpact,
             // aimDir, not facingDir (Obsidian 754): cluster-tap auto-aim sets
             // the AIM instantly, but the body only eases toward it - firing
             // along the body's current facing threw the orb wherever the hero
@@ -133,9 +188,17 @@ export const CLASSES = {
         desc: 'Icy shockwave: damages and drastically slows everything around you.',
         exec(game, p) {
           audio.play('frost_nova');
+          const t = p.talentFor('frost_nova');
           game.aoeDamage(p.pos.x, p.pos.z, 4.2, p.damage * 1.3, {
-            source: 'player', status: { slow: { mult: 0.35, duration: 3.5 } },
+            source: 'player', status: { slow: { mult: 0.35, duration: t === 'frost_freeze' ? 1.5 : 3.5 } },
           });
+          if (t === 'frost_freeze') game.stunEnemiesNear(p.pos.x, p.pos.z, 4.2, 1.6);
+          else if (t === 'frost_field') {
+            game.addZone({
+              x: p.pos.x, z: p.pos.z, radius: 4.2, duration: 5, tick: 0.5, dps: p.damage * 0.4,
+              friendly: true, color: 0x9adfff, status: { slow: { mult: 0.4, duration: 1.2 } },
+            });
+          }
           game.particles.ring(p.pos.x, 0.4, p.pos.z, 4.2, 0x9adfff);
         },
       },
@@ -144,8 +207,17 @@ export const CLASSES = {
         desc: 'Teleport a short distance in the direction you face.',
         exec(game, p) {
           audio.play('blink');
+          const t = p.talentFor('blink');
           game.particles.burst(p.pos.x, 1, p.pos.z, 20, 0xc09aff, { speed: 3, life: 0.4 });
-          p.blink(7, game);
+          if (t === 'blink_burst') {
+            game.aoeDamage(p.pos.x, p.pos.z, 2.8, p.damage * 1.6, { source: 'player', knockback: 4 });
+            game.particles.ring(p.pos.x, 0.5, p.pos.z, 2.8, 0xc09aff);
+          }
+          p.blink(t === 'blink_phase' ? 10 : 7, game);
+          if (t === 'blink_burst') {
+            game.aoeDamage(p.pos.x, p.pos.z, 2.8, p.damage * 1.6, { source: 'player', knockback: 4 });
+            game.particles.ring(p.pos.x, 0.5, p.pos.z, 2.8, 0xc09aff);
+          } else if (t === 'blink_phase') p.invulnTimer = Math.max(p.invulnTimer, 0.7);
           game.particles.burst(p.pos.x, 1, p.pos.z, 20, 0xc09aff, { speed: 3, life: 0.4 });
         },
       },
@@ -154,6 +226,28 @@ export const CLASSES = {
         desc: 'Call down a crackling storm around you for 4 seconds.',
         exec(game, p) {
           audio.play('arcane_storm');
+          const t = p.talentFor('arcane_storm');
+          if (t === 'storm_seek') {
+            // three storms on the three nearest enemies within reach (fallback: on the hero)
+            const near = game.enemies.filter((e) => !e.dead && Math.hypot(e.pos.x - p.pos.x, e.pos.z - p.pos.z) < 12)
+              .sort((a, b) => Math.hypot(a.pos.x - p.pos.x, a.pos.z - p.pos.z) - Math.hypot(b.pos.x - p.pos.x, b.pos.z - p.pos.z));
+            const n = Math.min(3, near.length);
+            for (let i = 0; i < n; i++) {
+              game.addZone({
+                x: near[i].pos.x, z: near[i].pos.z, radius: 2.3, duration: 4, tick: 0.4,
+                dps: p.damage * 2.2, friendly: true, color: 0xb45eff, spark: true,
+              });
+            }
+            if (n === 0) game.addZone({ x: p.pos.x, z: p.pos.z, radius: 2.3, duration: 4, tick: 0.4, dps: p.damage * 2.2, friendly: true, color: 0xb45eff, spark: true });
+            return;
+          }
+          if (t === 'storm_static') {
+            game.addZone({
+              x: p.pos.x, z: p.pos.z, radius: 5.2, duration: 5.5, tick: 0.4, dps: p.damage * 1.7,
+              friendly: true, color: 0x7a8aff, spark: true, status: { slow: { mult: 0.5, duration: 1.2 } },
+            });
+            return;
+          }
           // centered on the player — enemies path toward you, so this maximizes hits
           game.addZone({
             x: p.pos.x, z: p.pos.z, radius: 3.4, duration: 4, tick: 0.4,
@@ -179,12 +273,26 @@ export const CLASSES = {
         desc: 'Loose a fan of five arrows.',
         exec(game, p) {
           audio.play('multishot');
+          const t = p.talentFor('multishot');
+          if (t === 'multi_lance') {
+            game.spawnProjectile({
+              x: p.pos.x, z: p.pos.z, dir: { x: p.aimDir.x, z: p.aimDir.z },
+              speed: 30, radius: 0.35, damage: p.damage * 2.2, friendly: true, pierce: 5,
+              color: 0xffe9a0, size: 0.2, arrow: true, hitSound: 'arrow_hit', life: 1.2,
+            });
+            return;
+          }
           for (let i = -2; i <= 2; i++) {
             const a = p.aimAngle + i * 0.16; // fan centres on the AIM, not the easing body facing (754)
             game.spawnProjectile({
               x: p.pos.x, z: p.pos.z, dir: { x: Math.cos(a), z: Math.sin(a) },
               speed: 22, radius: 0.3, damage: p.damage * 1.1, friendly: true,
               color: 0xd8c890, size: 0.14, arrow: true, hitSound: 'arrow_hit',
+              // Explosive Volley: only the centre arrow carries the blast
+              onImpact: (t === 'multi_blast' && i === 0) ? (x, z, g) => {
+                g.aoeDamage(x, z, 2.4, p.damage * 1.6, { source: 'player' });
+                g.particles.burst(x, 0.9, z, 22, 0xffa040, { speed: 4.5, life: 0.4 });
+              } : null,
             });
           }
         },
@@ -194,6 +302,22 @@ export const CLASSES = {
         desc: 'Roll quickly in your movement direction, evading all damage.',
         exec(game, p) {
           audio.play('dodge_roll');
+          const t = p.talentFor('dodge_roll');
+          if (t === 'roll_smoke') {
+            game.addZone({
+              x: p.pos.x, z: p.pos.z, radius: 2.6, duration: 3.5, tick: 0.5, dps: p.damage * 0.4,
+              friendly: true, color: 0x9aa0a8, status: { slow: { mult: 0.4, duration: 1.2 } },
+            });
+          } else if (t === 'roll_snap') {
+            for (let i = -1; i <= 1; i++) {
+              const a = p.aimAngle + i * 0.12;
+              game.spawnProjectile({
+                x: p.pos.x, z: p.pos.z, dir: { x: Math.cos(a), z: Math.sin(a) },
+                speed: 24, radius: 0.3, damage: p.damage * 1.2, friendly: true,
+                color: 0xd8c890, size: 0.14, arrow: true, hitSound: 'arrow_hit',
+              });
+            }
+          }
           p.startDash(12, 0.28, { invulnerable: true });
         },
       },
@@ -202,6 +326,30 @@ export const CLASSES = {
         desc: 'Plant a trap that bursts into lingering poison when an enemy nears.',
         exec(game, p) {
           audio.play('trap_place');
+          const t = p.talentFor('poison_trap');
+          if (t === 'trap_flask') {
+            // thrown to the cursor and bursts at once (no arming)
+            const pt = p.aimPoint(9);
+            const ok = game.isWalkable(pt.x, pt.z, 0.3);
+            game.addZone({
+              x: ok ? pt.x : p.pos.x, z: ok ? pt.z : p.pos.z, radius: 3.2, duration: 4.5, tick: 0.5,
+              dps: p.damage * 0.9, friendly: true, color: 0x6ad83a,
+              status: { poison: { dps: p.damage * 0.4, duration: 2 } },
+            });
+            return;
+          }
+          if (t === 'trap_triple') {
+            for (let i = -1; i <= 1; i++) {
+              const a = p.aimAngle + i * 0.8;
+              const x = p.pos.x + Math.cos(a) * 2.4, z = p.pos.z + Math.sin(a) * 2.4;
+              const ok = game.isWalkable(x, z, 0.3);
+              game.placeTrap({
+                x: ok ? x : p.pos.x, z: ok ? z : p.pos.z, radius: 1.1, cloudRadius: 2.2,
+                dps: p.damage * 0.7, duration: 3.5,
+              });
+            }
+            return;
+          }
           game.placeTrap({
             x: p.pos.x, z: p.pos.z, radius: 1.2, cloudRadius: 3,
             dps: p.damage * 0.9, duration: 4,
@@ -213,6 +361,24 @@ export const CLASSES = {
         desc: 'After a beat, arrows hammer the area around you.',
         exec(game, p) {
           audio.play('rain_arrows');
+          const t = p.talentFor('rain_arrows');
+          if (t === 'rain_marked') {
+            const pt = p.aimPoint(11);
+            const ok = game.isWalkable(pt.x, pt.z, 0.3);
+            game.addZone({
+              x: ok ? pt.x : p.pos.x, z: ok ? pt.z : p.pos.z, radius: 4.4, duration: 2.8, tick: 0.35, delay: 0.7,
+              dps: p.damage * 3.4, friendly: true, color: 0xa8e86a, arrows: true,
+            });
+            return;
+          }
+          if (t === 'rain_suppress') {
+            game.addZone({
+              x: p.pos.x, z: p.pos.z, radius: 4.4, duration: 3.6, tick: 0.35, delay: 0.15,
+              dps: p.damage * 1.8, friendly: true, color: 0xa8e86a, arrows: true,
+              status: { slow: { mult: 0.5, duration: 1.2 } },
+            });
+            return;
+          }
           // centered on the player so it lands on the enemies converging on you
           game.addZone({
             x: p.pos.x, z: p.pos.z, radius: 3.6, duration: 2.6, tick: 0.35, delay: 0.6,
