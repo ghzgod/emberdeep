@@ -937,6 +937,26 @@ body.touch-mode #interact-multi { bottom: 44px; }
   font-family: inherit; pointer-events: auto;
 }
 .overlay-close:hover { border-color: var(--gold); color: var(--gold); }
+/* Fullscreen toggle (TODO 1024). Title screen: the same round corner control
+   as .overlay-close. Pause menu: a normal menu row with the icon before the
+   words. Hidden (.hidden) when already running as the installed app. */
+#title-screen > #fs-title {
+  position: absolute; top: 14px; right: 14px; z-index: 30;
+  width: 42px; height: 42px; border-radius: 50%; padding: 0;
+  border: 1px solid var(--panel-border); background: var(--panel);
+  color: var(--parchment); font-size: 20px; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+}
+#title-screen > #fs-title:hover { border-color: var(--gold); color: var(--gold); }
+#title-screen > #fs-title.hidden { display: none; }
+.menu-btn.fs-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.menu-btn.fs-btn .ui-ic { flex: none; }
+#fs-tip {
+  position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 200;
+  width: max-content; max-width: min(420px, calc(100vw - 32px)); padding: 10px 16px; border-radius: 10px;
+  background: var(--panel); border: 1px solid var(--panel-border); color: var(--parchment);
+  font-size: 14px; line-height: 1.4; text-align: center; pointer-events: none;
+}
 
 /* ---------- Floaters ---------- */
 /* Below #hud (z 10): floating world text (damage numbers, overhead labels,

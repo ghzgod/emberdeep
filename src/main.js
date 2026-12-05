@@ -1,8 +1,23 @@
 import { Game } from './game.js';
+import { initFullscreenButtons } from './ui/fullscreen.js';
 
 const game = new Game();
 if (import.meta.env.DEV) window.__game = game; // dev-only debug handle; stripped from prod build
 game.boot();
+
+// Fullscreen toggle on every device (TODO 1024). iPhone Safari has no
+// fullscreen API, so there the button explains the home-screen route instead.
+initFullscreenButtons('.fs-btn', {
+  onUnsupported() {
+    if (document.getElementById('fs-tip')) return;
+    const tip = document.createElement('div');
+    tip.id = 'fs-tip';
+    tip.setAttribute('role', 'status');
+    tip.textContent = 'For fullscreen on iPhone, tap Share, then Add to Home Screen, and open Emberdeep from there.';
+    document.body.appendChild(tip);
+    setTimeout(() => tip.remove(), 6000);
+  },
+});
 
 // title screen: platform-appropriate controls + build stamp
 try {
