@@ -7,7 +7,7 @@ import { generateDungeon, generateTown, FLOOR, WALL, DOOR, BRIDGE } from './worl
 import { buildDungeonMeshes, TILE, tileToWorld, worldToTile, setWallCellStage, buildNpcModel } from './world/meshbuilder.js';
 import { themeForFloor, actOfFloor, actFloorOf, makeGlowTexture } from './world/textures.js';
 import { Player, xpForLevel } from './entities/player.js';
-import { Enemy, Boss, ENEMY_TYPES, ACT_BOSSES, buildEnemyMesh, buildBossMesh, resetEnemyAnimBudget } from './entities/enemies.js';
+import { Enemy, Boss, ENEMY_TYPES, ACT_BOSSES, buildEnemyMesh, buildBossMesh, resetEnemyAnimBudget, tickEnemyAffixFx, clearEnemyAffixFx } from './entities/enemies.js';
 import { attachEnemyModel, typeModelKey, bossModelKey } from './entities/enemyModel.js';
 import { buildAnimatedHero, tintHoodedHeadMap, anchorToBodyBone, applyRobeTint } from './entities/heroModel.js';
 import { CLASSES, buildHeroMesh } from './entities/classes.js';
@@ -774,6 +774,7 @@ export class Game {
     for (const t of this.traps) { this.scene.remove(t.mesh); disposeDeep(t.mesh); }
     this.traps = [];
     this.projectiles.clear();
+    clearEnemyAffixFx(); // elite blasts and frost from the old floor
     this.loot.clear();
     this.particles.clear();
     this.ui.floaters.clear();
@@ -3925,7 +3926,7 @@ export class Game {
     const real = [];
     let maxId = this.netEnemySeq;
     for (const mo of mirrors) {
-      const e = mo.isBoss ? new Boss(this.floor) : new Enemy(mo.typeId, this.floor, { miniboss: mo.miniboss, elite: mo.elite });
+      const e = mo.isBoss ? new Boss(this.floor) : new Enemy(mo.typeId, this.floor, { miniboss: mo.miniboss, elite: mo.elite, affixes: mo.affixes });
       e.maxHp = mo.maxHp;
       e.hp = mo.hp;
       e.pos.copy(mo.pos);
@@ -3946,7 +3947,7 @@ export class Game {
   serializeEnemy(e) {
     return {
       id: e.netId, ty: e.typeId, x: e.pos.x, z: e.pos.z,
-      hp: e.hp, mhp: e.maxHp, mb: e.miniboss, el: e.elite, boss: !!e.isBoss, name: e.name,
+      hp: e.hp, mhp: e.maxHp, mb: e.miniboss, el: e.elite, boss: !!e.isBoss, name: e.name, af: e.affixes,
     };
   }
 
@@ -4015,7 +4016,7 @@ export class Game {
       targetPos: new THREE.Vector3(spec.x, 0, spec.z),
       radius: spec.boss ? 1.0 : (ENEMY_TYPES[spec.ty]?.radius || 0.4) * (spec.mb ? 1.4 : 1),
       hp: spec.hp, maxHp: spec.mhp,
-      miniboss: spec.mb, elite: spec.el, isBoss: spec.boss, name: spec.name,
+      miniboss: spec.mb, elite: spec.el, isBoss: spec.boss, name: spec.name, affixes: spec.af,
       dead: false, state: 'chase', hitFlash: 0, mesh,
       mirror: true,
     });
@@ -6460,6 +6461,7 @@ export class Game {
       if (this._levelStamps.length >= 10 && now > (this.cheatLockUntil || 0)) this.applyCheatLockout('impossible leveling');
     }
     resetEnemyAnimBudget(); // per-frame modeled-enemy mixer.update() cap (see enemies.js)
+    tickEnemyAffixFx(wdt, this); // elite blasts + frost patches on the world clock (pause + hit-stop aware)
     if (net.active && !net.isHost) {
       this.updateGuestMirrors(dt);   // host runs the real enemy AI
     } else {

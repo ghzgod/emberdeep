@@ -30,7 +30,16 @@ const FLOATER_HOVER = { ghost: 0.9 };
 // mobs always get priority and only the overflow beyond MAX_ANIMATED freezes
 // on its last pose for that frame instead of mixer.update()-ing.
 let _animBudget = MAX_ANIMATED;
-export function resetEnemyAnimBudget() { _animBudget = MAX_ANIMATED; }
+export function resetEnemyAnimBudget() {
+  _animBudget = MAX_ANIMATED;
+  // Affix fx (pending death blasts, frost patches) tick from here, which
+  // game.js already calls once per live frame, unless game.js drives them
+  // itself through tickEnemyAffixFx (then _fxExternal suppresses this path).
+  const now = performance.now();
+  const dt = Math.min(0.1, (now - _fxLastAt) / 1000);
+  _fxLastAt = now;
+  if (!_fxExternal && _fxGame && _fxBusy) _tickAffixFx(dt, _fxGame);
+}
 
 // Enemy archetypes. Stats scale with dungeon floor.
 export const ENEMY_TYPES = {
@@ -302,6 +311,145 @@ function _flowDir(game, x, z, targetX, targetZ) {
 }
 const NO_LOS_GIVE_UP = 8; // seconds without line of sight before a chaser stands down
 
+
+// ---------------- Elite affixes (TODO 1015) ----------------
+// Elites (never minibosses or bosses) roll 1 affix on floors 1-9, 2 from 10.
+// Affix ids live on enemy.affixes and prefix the name ("Swift Shielded Elite
+// Skeleton"), which game.js already shows in the kill floater and co-op spec.
+export const AFFIXES = {
+  fast: 'Swift',
+  shielded: 'Shielded',
+  vampiric: 'Vampiric',
+  exploding: 'Volatile',
+  'frost-trail': 'Frostbound',
+  teleporting: 'Blinking',
+};
+const AFFIX_IDS = Object.keys(AFFIXES);
+const FAST_SPEED_MUL = 1.45, FAST_WINDUP_MUL = 0.6;
+const SHIELD_FRAC = 0.4, SHIELD_REGEN_DELAY = 5, SHIELD_REGEN_TIME = 2;
+const VAMP_FRAC = 0.25;
+const BLAST_DELAY = 0.8, BLAST_RADIUS = 3, BLAST_POOL = 8;
+const FROST_MAX = 24, FROST_LIFE = 3.5, FROST_RADIUS = 1.0, FROST_SLOW = 0.65, FROST_STEP = 0.9;
+const BLINK_MIN_DIST = 6;
+
+// Shared, cached assets: userData.shared keeps game.js disposeDeep away from them.
+let _fxAssets = null;
+function fxAssets() {
+  if (_fxAssets) return _fxAssets;
+  const flat = (r) => { const g = new THREE.CircleGeometry(r, 28); g.rotateX(-Math.PI / 2); g.userData.shared = true; return g; };
+  const mat = (color, opacity) => {
+    const m = new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false });
+    m.userData.shared = true;
+    return m;
+  };
+  const shellGeo = new THREE.SphereGeometry(1, 14, 10);
+  shellGeo.userData.shared = true;
+  return (_fxAssets = {
+    disc: flat(1), shellGeo,
+    blastMat: mat(0xff4a1a, 0.5), frostMat: mat(0x9adfff, 0.55), shellMat: mat(0x6ab8ff, 0.28),
+  });
+}
+const _blasts = [];
+const _frost = [];
+let _frostCursor = 0;
+let _fxScene = null, _fxGame = null, _fxBusy = false, _fxExternal = false, _fxLastAt = 0;
+function ensureFxPools(game) {
+  _fxGame = game;
+  if (_fxScene === game.scene) return;
+  const a = fxAssets();
+  if (!_blasts.length) {
+    for (let i = 0; i < BLAST_POOL; i++) _blasts.push({ on: false, x: 0, z: 0, t: 0, dmg: 0, dungeon: null, mesh: new THREE.Mesh(a.disc, a.blastMat) });
+    for (let i = 0; i < FROST_MAX; i++) _frost.push({ life: 0, mesh: new THREE.Mesh(a.disc, a.frostMat) });
+    for (const o of _blasts.concat(_frost)) { o.mesh.visible = false; o.mesh.position.y = 0.07; o.mesh.renderOrder = 2; }
+  }
+  for (const o of _blasts) game.scene.add(o.mesh);
+  for (const o of _frost) game.scene.add(o.mesh);
+  _fxScene = game.scene;
+}
+function queueBlast(game, x, z, dmg) {
+  ensureFxPools(game);
+  let b = null;
+  for (let i = 0; i < _blasts.length; i++) if (!_blasts[i].on) { b = _blasts[i]; break; }
+  if (!b) b = _blasts[0]; // pool exhausted: recycle the oldest slot rather than skip the blast
+  b.on = true; b.x = x; b.z = z; b.t = 0; b.dmg = dmg; b.dungeon = game.dungeon;
+  b.mesh.position.set(x, 0.07, z);
+  b.mesh.scale.setScalar(0.01);
+  b.mesh.visible = true;
+  _fxBusy = true;
+}
+function spawnFrost(game, x, z) {
+  ensureFxPools(game);
+  const f = _frost[_frostCursor];
+  _frostCursor = (_frostCursor + 1) % FROST_MAX; // oldest patch is recycled at the cap
+  f.life = FROST_LIFE;
+  f.mesh.position.set(x, 0.06, z);
+  f.mesh.scale.setScalar(FROST_RADIUS);
+  f.mesh.visible = true;
+  _fxBusy = true;
+}
+let _fxDungeon = null;
+function _tickAffixFx(dt, game) {
+  let busy = false;
+  if (game.dungeon !== _fxDungeon) { // floor changed: patches belong to the old layout
+    _fxDungeon = game.dungeon;
+    for (let i = 0; i < _frost.length; i++) { _frost[i].life = 0; _frost[i].mesh.visible = false; }
+  }
+  for (let i = 0; i < _blasts.length; i++) {
+    const b = _blasts[i];
+    if (!b.on) continue;
+    if (b.dungeon !== game.dungeon) { b.on = false; b.mesh.visible = false; continue; } // floor changed
+    b.t += dt;
+    if (b.t < BLAST_DELAY) {
+      busy = true;
+      // expanding ground telegraph: the disc reaches the true blast radius at detonation
+      b.mesh.scale.setScalar(Math.max(0.01, BLAST_RADIUS * (b.t / BLAST_DELAY)));
+      continue;
+    }
+    b.on = false; b.mesh.visible = false;
+    game.aoeHitPlayers(b.x, b.z, BLAST_RADIUS, b.dmg);
+    game.particles.burst(b.x, 0.8, b.z, 30, 0xff6a2a, { speed: 6, life: 0.55, size: 0.16 });
+    game.particles.burst(b.x, 0.8, b.z, 14, 0xffd24a, { speed: 3.5, life: 0.4, size: 0.12 });
+    game.shake?.(0.3);
+  }
+  const pl = game.player;
+  const reach2 = (FROST_RADIUS + 0.25) * (FROST_RADIUS + 0.25);
+  for (let i = 0; i < _frost.length; i++) {
+    const f = _frost[i];
+    if (f.life <= 0) continue;
+    f.life -= dt;
+    if (f.life <= 0) { f.mesh.visible = false; continue; }
+    busy = true;
+    // shared material cannot fade per patch, so shrink out over the last second
+    f.mesh.scale.setScalar(FROST_RADIUS * (f.life < 1 ? f.life : 1));
+    if (pl && !pl.dead) {
+      const dx = pl.pos.x - f.mesh.position.x, dz = pl.pos.z - f.mesh.position.z;
+      if (dx * dx + dz * dz < reach2) {
+        // reuse the player's existing slow status (player.js addStatus / speed
+        // getter): one tagged entry is refreshed while standing in frost
+        const sts = pl.statuses;
+        let st = null;
+        for (let k = 0; k < sts.length; k++) if (sts[k].frostTrail) { st = sts[k]; break; }
+        if (st) st.t = Math.max(st.t, 0.35);
+        else pl.addStatus({ frostTrail: true, slow: { mult: FROST_SLOW, duration: 0.35 } });
+      }
+    }
+  }
+  _fxBusy = busy;
+}
+// game.js may call this once per frame (before/after the enemy loop) to drive
+// the fx with the game's own dt (pause and time-scale aware).
+export function tickEnemyAffixFx(dt, game) {
+  _fxExternal = true;
+  if (_fxBusy) _tickAffixFx(dt, game);
+}
+// Drop pending blasts and frost patches (floor teardown); optional, floors
+// changing is also detected through game.dungeon.
+export function clearEnemyAffixFx() {
+  for (const b of _blasts) { b.on = false; b.mesh.visible = false; }
+  for (const f of _frost) { f.life = 0; f.mesh.visible = false; }
+  _fxBusy = false;
+}
+
 export class Enemy {
   constructor(typeId, floor, opts = {}) {
     this.typeId = typeId;
@@ -335,6 +483,9 @@ export class Enemy {
     this.maxHp = Math.round(hp);
     this.hp = this.maxHp;
     this.damage = damage;
+    this.affixes = [];
+    this._windupMul = 1;
+    if (this.elite && !this.miniboss) this._installAffixes(opts.affixes, floor);
 
     this.pos = new THREE.Vector3();
     this.state = 'idle';        // idle | chase | windup | recover | stunned
@@ -436,6 +587,133 @@ export class Enemy {
     this.hp = Math.round(this.hp * hpMult);
     this.damage *= 1 + (hpMult - 1) * 0.6;
     this.powerMult = hpMult; // exposed for debugging/balance verification
+  }
+
+  // Roll (or accept a forced / mirrored list of) affixes and wire their state.
+  // Lethal-damage and shield absorption ride on an hp accessor so game.js's
+  // plain `e.hp -= dmg` needs no change.
+  _installAffixes(forced, floor) {
+    let ids = forced;
+    if (!ids) {
+      const pool = AFFIX_IDS.slice();
+      const n = floor >= 10 ? 2 : 1;
+      ids = [];
+      for (let i = 0; i < n; i++) ids.push(pool.splice((Math.random() * pool.length) | 0, 1)[0]);
+    }
+    for (const id of ids) if (AFFIXES[id] && !this.affixes.includes(id)) this.affixes.push(id);
+    if (!this.affixes.length) return;
+    const has = (id) => this.affixes.includes(id);
+    this._hasAffix = true;
+    if (has('fast')) { this.speed *= FAST_SPEED_MUL; this._windupMul = FAST_WINDUP_MUL; }
+    this._vamp = has('vampiric');
+    this._explodes = has('exploding');
+    this._frosty = has('frost-trail');
+    this._blinks = has('teleporting');
+    if (this._blinks) this._blinkT = 4 + Math.random() * 2;
+    this._shielded = has('shielded');
+    if (this._shielded) {
+      this._shieldMax = Math.round(this.maxHp * SHIELD_FRAC);
+      this._shield = this._shieldMax;
+      this._shieldT = 0;
+      this._shieldSized = false;
+    }
+    this.name = `${this.affixes.map((id) => AFFIXES[id]).join(' ')} ${this.name}`;
+    if (this._shielded || this._explodes) {
+      this._hpv = this.hp;
+      delete this.hp;
+      Object.defineProperty(this, 'hp', {
+        configurable: true, enumerable: true,
+        get() { return this._hpv; },
+        set(v) {
+          const cur = this._hpv;
+          if (v < cur) {
+            if (this._shield > 0) {
+              const d = cur - v;
+              if (d <= this._shield) { this._shield -= d; v = cur; } else { v = cur - (d - this._shield); this._shield = 0; }
+            }
+            if (this._shielded) this._shieldT = SHIELD_REGEN_DELAY;
+            if (v <= 0 && this._explodes && !this._blastQueued && this._game) {
+              this._blastQueued = true;
+              queueBlast(this._game, this.pos.x, this.pos.z, this.damage);
+            }
+          }
+          this._hpv = v;
+        },
+      });
+    }
+  }
+
+  // maxHp can change after construction (power scaling runs on first update).
+  _sizeShield() {
+    this._shieldSized = true;
+    const full = this._shield >= this._shieldMax;
+    this._shieldMax = Math.round(this.maxHp * SHIELD_FRAC);
+    if (full) this._shield = this._shieldMax;
+  }
+
+  vampHeal(dealt) {
+    if (!this._vamp || this.dead || !(dealt > 0)) return;
+    this.hp = Math.min(this.maxHp, this.hp + dealt * VAMP_FRAC);
+    if (this._game) this._game.particles.burst(this.pos.x, 1.0, this.pos.z, 3, 0xc02040, { speed: 1, life: 0.35, size: 0.1 });
+  }
+
+  _updateAffixes(dt, game, tPos, dist) {
+    if (this._shielded) {
+      if (this._shield < this._shieldMax) {
+        this._shieldT -= dt;
+        if (this._shieldT <= 0) this._shield = Math.min(this._shieldMax, this._shield + this._shieldMax * dt / SHIELD_REGEN_TIME);
+      }
+      this._syncShell(dt);
+    }
+    if (this._frosty && this.state !== 'idle') {
+      const fx = this._frostX, fz = this._frostZ;
+      if (fx === undefined || Math.hypot(this.pos.x - fx, this.pos.z - fz) >= FROST_STEP) {
+        this._frostX = this.pos.x; this._frostZ = this.pos.z;
+        spawnFrost(game, this.pos.x, this.pos.z);
+      }
+    }
+    if (this._blinks && this.state === 'chase') {
+      this._blinkT -= dt;
+      if (this._blinkT <= 0 && dist > BLINK_MIN_DIST) {
+        for (let i = 0; i < 8; i++) {
+          const a = Math.random() * Math.PI * 2, r = 2 + Math.random();
+          const nx = tPos.x + Math.cos(a) * r, nz = tPos.z + Math.sin(a) * r;
+          if (!this._okAt(game, nx, nz)) continue;
+          game.particles.burst(this.pos.x, 0.9, this.pos.z, 14, 0xb06aff, { speed: 3, life: 0.4, size: 0.12 });
+          this.pos.x = nx; this.pos.z = nz;
+          game.particles.burst(nx, 0.9, nz, 14, 0xb06aff, { speed: 3, life: 0.4, size: 0.12 });
+          this._blockT = 0;
+          break;
+        }
+        this._blinkT = 4 + Math.random() * 2;
+      }
+    }
+  }
+
+  // Translucent bubble while the shield holds. Added only once the model swap
+  // is done (attachEnemyModel clears non-bar children), sized to the model.
+  _syncShell(dt) {
+    let sh = this._shell;
+    const up = this._shield > 0;
+    if (!sh) {
+      if (!up) return;
+      this._shellWait = (this._shellWait || 0) + dt;
+      if (!this._modelReady && typeModelKey(this.typeId) && this._shellWait < 2.5) return;
+      const a = fxAssets();
+      sh = this._shell = new THREE.Mesh(a.shellGeo, a.shellMat);
+      sh.name = 'AffixShell';
+      sh.renderOrder = 3;
+      this.mesh.add(sh);
+      this._shellKey = -1;
+    }
+    if (sh.visible !== up) sh.visible = up;
+    const h = this.mesh.userData?.modelHeight || 1.6;
+    if (this._shellKey !== h) {
+      this._shellKey = h;
+      const r = Math.max(0.5, (this.mesh.userData?.footprintRadius || this.radius)) * 1.15;
+      sh.scale.set(r, h * 0.62, r);
+      sh.position.set(0, h * 0.5, 0);
+    }
   }
 
   get moveSpeed() {
@@ -626,6 +904,8 @@ export class Enemy {
     const player = game.player;
     // one-time crowned-enemy buff against the character's power (see method)
     if (!this._powerScaled) this._applyPowerScaling(game);
+    this._game = game; // death blast needs it from the hp setter
+    if (this._shielded && !this._shieldSized) this._sizeShield();
 
     this.attackCd = Math.max(0, this.attackCd - dt);
     this.hitFlash = Math.max(0, this.hitFlash - dt);
@@ -727,6 +1007,7 @@ export class Enemy {
       }
     }
 
+    if (this._hasAffix) this._updateAffixes(dt, game, tPos, distToPlayer);
     const atk = this.def.attack;
 
     switch (this.state) {
@@ -764,7 +1045,7 @@ export class Enemy {
           && (atk.kind !== 'ranged' || distToPlayer >= atk.keepDistance)) {
           if (this.attackCd <= 0) {
             this.state = 'windup';
-            this.stateTimer = atk.windup;
+            this.stateTimer = atk.windup * this._windupMul;
             if (atk.kind === 'slam') audio.play(this.def.sounds.special, { pos: this.pos, volume: 0.6 });
             this.mesh.userData?.anim?.playAttack();
           }
@@ -1010,7 +1291,7 @@ export class Enemy {
     // inside) the player than its own collision math intends.
     const scaleBase = this.miniboss ? 1.5 : this.elite ? 1.3 : 1;
     if (this.state === 'windup') {
-      const t = 1 - this.stateTimer / atk.windup;
+      const t = 1 - this.stateTimer / (atk.windup * this._windupMul);
       this.mesh.scale.setScalar(scaleBase * (1 + t * 0.15));
     } else {
       this.mesh.scale.setScalar(scaleBase);
@@ -1029,7 +1310,11 @@ export class Enemy {
       // per-type swing voice (see audio.ENEMY_ATTACK_SOUNDS): every melee
       // type sounds like itself, not a silent generic lunge
       audio.enemyAttack(this.typeId, { pos: this.pos });
-      if (distToTarget < this.attackReach + 0.4) game.hitTarget(target, this.damage);
+      if (distToTarget < this.attackReach + 0.4) {
+        const hp0 = target.local ? game.player.hp : 0;
+        game.hitTarget(target, this.damage);
+        if (this._vamp) this.vampHeal(target.local ? hp0 - game.player.hp : this.damage);
+      }
     } else if (atk.kind === 'slam') {
       game.shake(0.3);
       // the slam's hit circle must cover the closest distance a wide modeled
@@ -1037,7 +1322,9 @@ export class Enemy {
       const aoe = Math.max(atk.aoe, this.attackReach + 0.3);
       game.particles.ring(this.pos.x, 0.3, this.pos.z, aoe, 0xaaa8a0);
       audio.play('golem_slam', { pos: this.pos });
+      const hp0 = game.player.hp;
       game.aoeHitPlayers(this.pos.x, this.pos.z, aoe, this.damage);
+      if (this._vamp) this.vampHeal(hp0 - game.player.hp);
     } else if (atk.kind === 'ranged') {
       // per-type cast voice: witch/warlock no longer parrot the imp's shoot clip
       audio.enemyAttack(this.typeId, { pos: this.pos });
@@ -1056,6 +1343,7 @@ export class Enemy {
         x: this.pos.x, z: this.pos.z, dir: { x: dx / len, z: dz / len },
         speed: atk.projSpeed, radius: 0.3, damage: this.damage,
         friendly: false, color: proj.color, size: proj.size, trail: proj.trail,
+        owner: this._vamp ? this : null, // projectiles.js heals it on a hit
       });
     }
   }

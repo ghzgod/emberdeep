@@ -118,6 +118,7 @@ export class ProjectileSystem {
     p.aoe = opts.aoe || 0;
     p.status = opts.status || null;
     p.hitSound = opts.hitSound || null;
+    p.owner = opts.owner || null; // vampiric shooter, healed on hit
     p.life = opts.life ?? 2.5;
     p.arrow = !!opts.arrow;
     // Fireball-style core: faceted flickering orb + flame trail. Triggered by
@@ -187,6 +188,7 @@ export class ProjectileSystem {
 
     for (let i = this.active.length - 1; i >= 0; i--) {
       const p = this.active[i];
+      const px0 = p.x, pz0 = p.z; // segment start for the swept hit tests below
       p.x += p.dirX * p.speed * dt;
       p.z += p.dirZ * p.speed * dt;
       p.life -= dt;
@@ -222,7 +224,25 @@ export class ProjectileSystem {
       const coreColor = p.arrow ? p.arrowMat.color.getHex() : core.material.color.getHex();
 
       // wall collision — knock chips off the masonry + a coloured spark splash
-      if (!game.isWalkable(p.x, p.z, 0.1)) {
+      // Swept: step the segment prev->new at <=0.4 unit so a fast shot at a low
+      // frame rate cannot tunnel through a thin wall or a closed door.
+      const sdx = p.x - px0, sdz = p.z - pz0;
+      const slen = Math.hypot(sdx, sdz);
+      const nSteps = Math.max(1, Math.ceil(slen / 0.4));
+      let wallHit = false;
+      for (let s = 1; s <= nSteps; s++) {
+        const f = s / nSteps;
+        if (!game.isWalkable(px0 + sdx * f, pz0 + sdz * f, 0.1)) {
+          // park the shot at the last open point so impact fx sit at the wall face
+          const fb = (s - 1) / nSteps;
+          p.x = px0 + sdx * fb; p.z = pz0 + sdz * fb;
+          core.position.set(p.x, p.trailY, p.z);
+          glow.position.copy(core.position);
+          wallHit = true;
+          break;
+        }
+      }
+      if (wallHit) {
         hit = true;
         game.wallDebris(p.x, p.z, { dirX: p.dirX, dirZ: p.dirZ, tint: coreColor, y: p.trailY });
         game.particles.burst(p.x, p.trailY, p.z, 8, lighten(coreColor, 0.3), { speed: 3.2, life: 0.3, size: 0.08 });
@@ -231,8 +251,16 @@ export class ProjectileSystem {
       if (!hit && p.friendly) {
         for (const e of game.enemies) {
           if (e.dead) continue;
-          const d = Math.hypot(e.pos.x - p.x, e.pos.z - p.z);
-          if (d < e.radius + p.radius) {
+          // segment-vs-circle: closest point on prev->new to the enemy centre
+          const rr = e.radius + p.radius;
+          let tt = 0;
+          const l2 = sdx * sdx + sdz * sdz;
+          if (l2 > 1e-9) {
+            tt = ((e.pos.x - px0) * sdx + (e.pos.z - pz0) * sdz) / l2;
+            tt = tt < 0 ? 0 : tt > 1 ? 1 : tt;
+          }
+          const cx = px0 + sdx * tt - e.pos.x, cz = pz0 + sdz * tt - e.pos.z;
+          if (cx * cx + cz * cz < rr * rr) {
             hit = true;
             if (p.aoe) {
               game.aoeDamage(p.x, p.z, p.aoe, p.damage, { source: 'player', status: p.status });
@@ -251,10 +279,19 @@ export class ProjectileSystem {
       } else if (!hit && !p.friendly) {
         const pl = game.player;
         if (!pl.dead) {
-          const d = Math.hypot(pl.pos.x - p.x, pl.pos.z - p.z);
-          if (d < 0.45 + p.radius) {
+          const rr = 0.45 + p.radius;
+          let tt = 0;
+          const l2 = sdx * sdx + sdz * sdz;
+          if (l2 > 1e-9) {
+            tt = ((pl.pos.x - px0) * sdx + (pl.pos.z - pz0) * sdz) / l2;
+            tt = tt < 0 ? 0 : tt > 1 ? 1 : tt;
+          }
+          const cx = px0 + sdx * tt - pl.pos.x, cz = pz0 + sdz * tt - pl.pos.z;
+          if (cx * cx + cz * cz < rr * rr) {
             hit = true;
+            const hp0 = pl.hp;
             pl.takeDamage(p.damage, game);
+            if (p.owner) p.owner.vampHeal(hp0 - pl.hp);
           }
         }
       }
@@ -265,6 +302,7 @@ export class ProjectileSystem {
           game.particles.burst(p.x, 0.9, p.z, 18, 0xff6a3a, { speed: 4, life: 0.5 });
         }
         p.live = false;
+        p.owner = null;
         core.visible = false;
         glow.visible = false;
         this.active.splice(i, 1);
