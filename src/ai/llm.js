@@ -13,6 +13,8 @@
 // trips a short circuit-breaker after repeated failures so we never hammer a
 // struggling endpoint or make the player wait on it.
 
+import { localLLM } from './localLLM.js';
+
 const ENDPOINT = 'https://api.llm7.io/v1/chat/completions';
 // 891: optional Mistral proxy Worker (worker/mistral-proxy.js) that holds the
 // real Mistral key SERVER-SIDE. When a Worker URL is configured - paste your
@@ -59,7 +61,8 @@ class LLM {
   }
 
   // True unless the circuit-breaker is currently tripped.
-  get ready() { return Date.now() >= this.mutedUntil; }
+  // 1040: also true while the on-device model is loaded, so callers keep asking.
+  get ready() { return localLLM.ready || Date.now() >= this.mutedUntil; }
 
   _loadCache() {
     if (this._cache) return this._cache;
@@ -96,7 +99,16 @@ class LLM {
     // while the circuit-breaker is tripped.
     const cacheKey = cache ? hashStr(JSON.stringify(messages) + `|${temperature}|${maxTokens}`) : null;
     if (cacheKey) { const hit = this._cacheGet(cacheKey); if (hit != null) return hit; }
-    if (!this.ready) return null;
+    // 1040: on-device model first when loaded; while it loads, errors or times out
+    // (null) we continue to the keyless remote path below, then the caller's scripted lines.
+    if (localLLM.ready) {
+      const local = await localLLM.chat(messages, { temperature, maxTokens, timeout: Math.max(timeout * 2, 6000) });
+      if (local) {
+        if (cacheKey) this._cachePut(cacheKey, local);
+        return local;
+      }
+    }
+    if (Date.now() < this.mutedUntil) return null;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeout);
     try {

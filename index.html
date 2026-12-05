@@ -483,6 +483,9 @@
         <label>Full AI (learning bosses + natural voices) <span class="toggle"><input type="checkbox" id="set-natural-voice"><span class="toggle-track"><span class="toggle-knob"></span></span></span></label>
         <label>Enemy Taunts (spoken) <span class="toggle"><input type="checkbox" id="set-taunts" checked><span class="toggle-track"><span class="toggle-knob"></span></span></span></label>
         <label>18+ Mature Content <span class="toggle"><input type="checkbox" id="set-adult18"><span class="toggle-track"><span class="toggle-knob"></span></span></span></label>
+        <label id="set-localllm-row">Smarter NPCs (on-device) <span class="toggle"><input type="checkbox" id="set-localllm"><span class="toggle-track"><span class="toggle-knob"></span></span></span></label>
+        <p id="localllm-note" class="hint">Optional one-time download: about 1.4 GB with WebGPU, about 0.6 GB without. Runs on this computer, drains battery faster, and can be turned off any time.</p>
+        <p id="localllm-status" class="hint hidden"></p>
         <p id="voice-engine-status" class="hint hidden"></p>
         <div id="voice-engine-bar" class="hidden"><div id="voice-engine-fill"></div></div>
         <button id="btn-voice-retry" class="menu-btn small hidden" type="button">↻ Retry neural voices</button>

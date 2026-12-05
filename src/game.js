@@ -35,6 +35,7 @@ import { Tutorial } from './ui/tutorial.js';
 import { learner } from './ai/learner.js';
 import { roaster } from './ai/roaster.js';
 import { llm } from './ai/llm.js';
+import { localLLM } from './ai/localLLM.js';
 import { STORIES } from './story.js';
 import { generateTavernInterior, buildTavernInterior, generateTavernUpstairs, buildTavernUpstairsInterior, generateTavernCellar, buildTavernCellarInterior, TAVERN_VOID } from './world/tavern.js';
 import { Wanderer } from './entities/wanderer.js';
@@ -225,7 +226,7 @@ export class Game {
     const savedSettings = SaveManager.loadSettings();
     const firstVisit = !savedSettings;
     this.settings = Object.assign(
-      { masterVolume: 0.8, musicVolume: 0.6, sfxVolume: 0.9, quality: 'medium', screenShake: true, voiceMode: 'ptt', voiceThreshold: 12, taunts: true, voiceChatVolume: 0.9, speechVolume: 0.9, camZoom: 1,
+      { localLLM: false, masterVolume: 0.8, musicVolume: 0.6, sfxVolume: 0.9, quality: 'medium', screenShake: true, voiceMode: 'ptt', voiceThreshold: 12, taunts: true, voiceChatVolume: 0.9, speechVolume: 0.9, camZoom: 1,
         // 18+ mode (Obsidian 793): OFF by default and behind an age agreement.
         // Gates ALL vulgar/NSFW dialogue - the rude patrons' crude brush-offs
         // (782) and the flirty tavern NPC's sexual lines (783). With it off,
@@ -501,6 +502,10 @@ export class Game {
     this.ui.setLoadingProgress(1, 'Ready');
     this.state = 'title';
     this.ui.showTitle();
+
+    // 1040: on-device chat model, loaded in the background when opted in
+    // (the static import is tiny; the model library lives only in the worker chunk)
+    if (this.settings.localLLM === true && localLLM.supported()) localLLM.load('1.7B');
 
     // Post-update auto-resume (Obsidian 730): the "Update ready" toast stamps
     // this sessionStorage flag right before reloading. Land the player back
