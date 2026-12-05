@@ -1993,6 +1993,7 @@ function makeHangingLantern(cx, cz, group, darkWood) {
   flame.scale.y = 1.5; flame.position.set(cx, 2.22, cz); group.add(flame);
   const light = new THREE.PointLight(0xffb877, 10, 9, 1.6);
   light.position.set(cx, 2.22, cz); group.add(light);
+  return { flame, light };
 }
 
 // a bedside nightstand with a stub candle
@@ -2005,6 +2006,7 @@ function makeNightstand(cx, cz, group, darkWood) {
   const fl = new THREE.Mesh(new THREE.SphereGeometry(0.045, 6, 6),
     new THREE.MeshBasicMaterial({ color: 0xffcf7a }));
   fl.position.set(cx, 0.8, cz); group.add(fl);
+  return { candle, flame: fl };
 }
 
 // a simple guest bed; fancy=true dresses Rosalind's (crimson bedding, extra
@@ -2082,6 +2084,7 @@ export function buildTavernUpstairsInterior(opts = {}) {
   // HEADBOARD sits flush to the room's outer (building-edge) wall with the foot
   // pointing at the door - never floating mid-room facing away (the user's gripe).
   let rosalindBedPos = null;
+  let rosalindFx = null;
   const bedPositions = []; // for the lie-down interaction (842b)
   const doorLeaves = []; // 968(d): open-leaf collision segments (hero can't clip through)
   for (let ri = 0; ri < U_ROOMS.length; ri++) {
@@ -2097,7 +2100,7 @@ export function buildTavernUpstairsInterior(opts = {}) {
     // lies flat along the bed with the head at the headboard)
     bedPositions.push({ x: bedX, z: bedZ, headAngle: north ? -Math.PI / 2 : Math.PI / 2, standZ: north ? bedZ + 1.6 : bedZ - 1.6, fancy });
     // nightstand at the head of the bed
-    makeNightstand(bedX + 1.35, north ? bedZ - 0.9 : bedZ + 0.9, group, darkWood);
+    const nightstandFx = makeNightstand(bedX + 1.35, north ? bedZ - 0.9 : bedZ + 0.9, group, darkWood);
     // rug in front of the bed (toward the door / room centre)
     const rug = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.03, 1.8),
       new THREE.MeshStandardMaterial({ color: fancy ? 0x5a1226 : 0x4a3a52, roughness: 1 }));
@@ -2123,8 +2126,25 @@ export function buildTavernUpstairsInterior(opts = {}) {
       doorLeaves.push({ hx: dw.x - 0.92, hz: dw.z + 0.02, ex: dw.x - 0.92 + 1.7 * Math.cos(th), ez: dw.z + 0.02 - 1.7 * Math.sin(th) });
     }
     // corded hanging lantern above the room
-    makeHangingLantern(r.cxW, r.czW, group, darkWood);
+    const lanternFx = makeHangingLantern(r.cxW, r.czW, group, darkWood);
     if (fancy) {
+      // 1037: handles for the on-screen bedroom scene (the candle and lantern
+      // gutter out, the window is the moonlight source). Intensities are changed
+      // in place; no light is ever added or removed (that recompiles shaders).
+      rosalindFx = { lantern: lanternFx, flames: [nightstandFx.flame], stand: { x: bedX + 1.35, z: north ? bedZ - 0.9 : bedZ + 0.9 }, window: null };
+      {
+        const wz = north ? 2.0 + 0.03 : H * TILE - 2.0 - 0.03; // inner face of the outer wall
+        const wx = bedX + 2.55;
+        const frameMat = new THREE.MeshStandardMaterial({ color: 0x3a2a1a, roughness: 0.9 });
+        const pane = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 1.15), new THREE.MeshBasicMaterial({ color: 0x6d86c8 }));
+        pane.position.set(wx, 1.55, wz); pane.rotation.y = north ? 0 : Math.PI; group.add(pane);
+        const fz = north ? wz + 0.02 : wz - 0.02;
+        for (const [fx, fy, fw, fh] of [[0, 0.62, 1.04, 0.1], [0, -0.62, 1.04, 0.1], [-0.5, 0, 0.1, 1.3], [0.5, 0, 0.1, 1.3], [0, 0, 0.05, 1.15], [0, 0, 0.9, 0.05]]) {
+          const bar = new THREE.Mesh(new THREE.BoxGeometry(fw, fh, 0.05), frameMat);
+          bar.position.set(wx + fx, 1.55 + fy, fz); group.add(bar);
+        }
+        rosalindFx.window = { x: wx, y: 1.55, z: wz, pane };
+      }
       rosalindBedPos = { x: bedX, z: north ? bedZ + 1.3 : bedZ - 1.3 };
       for (const cxp of [-1.2, 1.2]) {
         const candle = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 0.3, 8),
@@ -2133,6 +2153,7 @@ export function buildTavernUpstairsInterior(opts = {}) {
         const flame = new THREE.Mesh(new THREE.SphereGeometry(0.05, 6, 6),
           new THREE.MeshBasicMaterial({ color: 0xffcf7a }));
         flame.position.set(bedX + cxp, 0.34, north ? bedZ + 2.4 : bedZ - 2.4); group.add(flame);
+        rosalindFx.flames.push(flame);
       }
     }
   }
@@ -2194,6 +2215,7 @@ export function buildTavernUpstairsInterior(opts = {}) {
     stairsDownPos: { x: down.x, z: HZ0 - 1.0 }, // north lip of the stairwell (solid floor)
     bedPositions,
     rosalindBedPos,
+    rosalindFx, // 1037: bedroom scene handles (lantern, flames, window)
     doorLeaves, // 968(d): open-door leaf segments for the hero push-out
 
     // guard-friendly empties so the shared tavern per-frame code no-ops up here

@@ -41,6 +41,9 @@ import { STORIES } from './story.js';
 import { generateTavernInterior, buildTavernInterior, generateTavernUpstairs, buildTavernUpstairsInterior, generateTavernCellar, buildTavernCellarInterior, TAVERN_VOID } from './world/tavern.js';
 import { Wanderer } from './entities/wanderer.js';
 import { perfHud } from './core/perfHud.js';
+import { installBedScene } from './bedScene.js';
+import { installDateBeats } from './dateBeats.js';
+import * as BedLines from './bedLines.js';
 import { TouchControls, isTouchDevice } from './core/touch.js';
 
 // Five acts × ten floors; the Dungeon Lord waits on floor 50. Beyond lies the endless abyss.
@@ -882,6 +885,7 @@ export class Game {
 
   teardownFloor() {
     this._abortFlirtStream?.(true); // leaving the room ends a streaming reply (1032)
+    this._bedSceneAbort?.(); this._danceAbort?.(); this._diceAbort?.(); // 1037/1036: cancel the bedroom scene and date beats
     this.safeZone = null;
     audio.stopFireCrackle(); // hearth loop is tavern-only (717); no-op elsewhere
     if (this._tavernOutside) { this.scene.remove(this._tavernOutside); disposeDeep(this._tavernOutside); this._tavernOutside = null; this._cullTavernOutside = null; } // 852 surround
@@ -2303,6 +2307,7 @@ export class Game {
     if (!pm._knowsName && /your name|what.*call you|who are you|name, (love|hero|stranger)/i.test(pm._lastLine || '')) {
       list.unshift({ tier: 2, label: `I'm ${this.playerName()}.` });
     }
+    this._dateChoices?.(pm, list); // 1036: dice / dance dates
     return list;
   }
 
@@ -2566,7 +2571,7 @@ export class Game {
       baseZ: 20.6, topZ: 16.6, stairX: 30.4, run: 0.44, rise: 0.32, steps: 9,
       pStep: 0, hStep: 0,
     };
-    if (pm) roaster.sayGated(this, 'Rosalind', 'Come on, hero — upstairs with me. *takes your hand*', this._flirtVoice(), pm, { durationMs: 3600, priority: true });
+    if (pm) roaster.sayGated(this, 'Rosalind', this._useName(pm, this._pick(BedLines.COME_ON_UP)), this._flirtVoice(), pm, { durationMs: 3600, priority: true });
   }
 
   // Y of the stair surface at a given z along the flight (0 at/below the base,
@@ -2905,7 +2910,7 @@ export class Game {
       });
       this.dungeonMeshes.group.add(npc.mesh);
     }
-    roaster.sayGated(this, 'Rosalind', 'This way, hero — my room\'s just down the hall.', this._flirtVoice(), { x: p.pos.x, z: p.pos.z }, { durationMs: 3600, priority: true });
+    roaster.sayGated(this, 'Rosalind', this._useName(this._flirtActive || {}, this._pick(BedLines.ENTER_ROOM)), this._flirtVoice(), { x: p.pos.x, z: p.pos.z }, { durationMs: 3600, priority: true });
     const bedC = (this.dungeonMeshes.bedPositions || []).find((bb) => bb.fancy) || { x: bp.x, z: bp.z, headAngle: 0, standZ: bp.z };
     this._followScene = {
       npc, bedC,
@@ -2925,7 +2930,7 @@ export class Game {
   _upstairsBeats(npc, bedC) {
     const adult = this.settings.adult18;
     const anchor = { x: bedC.x, z: bedC.z };
-    roaster.sayGated(this, 'Rosalind', adult ? 'Mmm, finally alone. Door\'s locked, hero.' : 'Finally, a little privacy.', this._flirtVoice(), anchor, { durationMs: 3600, priority: true });
+    roaster.sayGated(this, 'Rosalind', this._useName(this._flirtActive || {}, this._pick(adult ? BedLines.BEATS_ADULT : BedLines.BEATS_CLEAN)), this._flirtVoice(), anchor, { durationMs: 3600, priority: true });
     clearTimeout(this._roomFadeTimer);
     if (!npc) return;
     setTimeout(() => { if (this.inUpstairs) this._bedroomChoiceMenu(npc, bedC); }, 2600);
@@ -2965,7 +2970,7 @@ export class Game {
     npc.mesh.position.set(bedC.x + 1.0, 0, bedC.z + 1.2); // stand beside the bed
     npc.mesh.traverse((o) => { if (o.name === 'BlobShadow') o.visible = true; });
     npc.x = npc.mesh.position.x; npc.z = npc.mesh.position.z;
-    roaster.sayGated(this, 'Rosalind', this._pick(['Mmm, I should get up… you can stay, though.', 'Can\'t lie abed all day. Don\'t you move, love.', 'Up I get. Someone\'s got to keep this place honest.']), this._flirtVoice(), { x: npc.mesh.position.x, z: npc.mesh.position.z }, { durationMs: 3600, priority: true });
+    roaster.sayGated(this, 'Rosalind', this._useName(this._flirtActive || {}, this._pick(BedLines.GETS_UP)), this._flirtVoice(), { x: npc.mesh.position.x, z: npc.mesh.position.z }, { durationMs: 3600, priority: true });
     // give her a small potter target so she paces her room a little
     this._roomRosalindWander = { x: bedC.x - 1.4, z: bedC.z + 1.4, t: 0 };
   }
@@ -3001,18 +3006,33 @@ export class Game {
   }
 
   _bedSex(npc, bedC) {
+    // a second go from the post-morning menu: stand both of you up first, since the finished scene still holds the bed pose (1037)
+    if (this._bedScene?.phase === 'post') {
+      this._bedSceneAbort(true);
+      if (this._lyingBed) this._standFromBed();
+      if (this._rosalindInBed && npc?.mesh) {
+        this._rosalindInBed = false;
+        npc.mesh.rotation.order = 'YXZ'; npc.mesh.rotation.set(0, Math.PI, 0);
+        npc.mesh.position.set(bedC.x + 1.0, 0, bedC.z + 1.2);
+        npc.mesh.traverse((o) => { if (o.name === 'BlobShadow') o.visible = true; });
+        npc.x = npc.mesh.position.x; npc.z = npc.mesh.position.z;
+      }
+    }
+    // 1037: the on-screen scene; the old cut to black stays as the reduce-motion fallback
+    if (!this.settings.reduceMotion && npc?.mesh && this.player?.mesh && this._bedSceneStart) { this._bedSceneStart(npc, bedC); return; }
     const anchor = { x: bedC.x, z: bedC.z };
+    const pmN = this._flirtActive || {};
     const T = (ms, fn) => setTimeout(() => { if (this.inUpstairs) fn(); }, ms);
-    T(200, () => { roaster.sayGated(this, 'Rosalind', '*laughs softly* Come here, then. Don\'t be shy.', this._flirtVoice(), anchor, { durationMs: 3000, priority: true }); this.ui.floaters?.spawn({ x: bedC.x, y: 1.2, z: bedC.z }, '💕', 'crit'); });
+    T(200, () => { roaster.sayGated(this, 'Rosalind', this._useName(pmN, this._pick(this.settings.adult18 ? BedLines.PULL_ADULT : BedLines.PULL_CLEAN)), this._flirtVoice(), anchor, { durationMs: 3000, priority: true }); this.ui.floaters?.spawn({ x: bedC.x, y: 1.2, z: bedC.z }, '💕', 'crit'); });
     T(2600, () => this._bedLieTogether(npc, bedC));
-    T(4600, () => { roaster.sayGated(this, 'Rosalind', '*kisses you* C\'mere, you…', this._flirtVoice(), anchor, { durationMs: 2400, priority: true }); this.ui.floaters?.spawn({ x: bedC.x, y: 1.2, z: bedC.z }, '💋', 'crit'); });
+    T(4600, () => { roaster.sayGated(this, 'Rosalind', this._useName(pmN, this._pick(BedLines.SEX_KISS)), this._flirtVoice(), anchor, { durationMs: 2400, priority: true }); this.ui.floaters?.spawn({ x: bedC.x, y: 1.2, z: bedC.z }, '💋', 'crit'); });
     this._roomFadeTimer = T(7000, () => this._fadeScene()); // fade-to-black (implied)
   }
 
   _bedKiss(npc, bedC) {
     const anchor = { x: bedC.x, z: bedC.z };
     this._bedLieTogether(npc, bedC);
-    setTimeout(() => { if (!this.inUpstairs) return; roaster.sayGated(this, 'Rosalind', '*soft kiss* Mmm. Sweet dreams, you.', this._flirtVoice(), anchor, { durationMs: 3200, priority: true }); this.ui.floaters?.spawn({ x: bedC.x, y: 1.2, z: bedC.z }, '💋', 'crit'); }, 400);
+    setTimeout(() => { if (!this.inUpstairs) return; roaster.sayGated(this, 'Rosalind', this._useName(this._flirtActive || {}, this._pick(BedLines.KISS_GOODNIGHT)), this._flirtVoice(), anchor, { durationMs: 3200, priority: true }); this.ui.floaters?.spawn({ x: bedC.x, y: 1.2, z: bedC.z }, '💋', 'crit'); }, 400);
     // she likes the gentleness; the Sleep option unlocks (no fade / no act)
     if (this._flirtActive) this._flirtActive.affinity = Math.min(8, (this._flirtActive.affinity || 0) + 1);
     this._sleepInvited = true;
@@ -3022,7 +3042,7 @@ export class Game {
     const anchor = { x: bedC.x, z: bedC.z };
     this._bedLieTogether(npc, bedC);
     this._sleepInvited = true;
-    setTimeout(() => { if (!this.inUpstairs) return; roaster.sayGated(this, 'Rosalind', 'Just hold me a while. It\'s been a long day.', this._flirtVoice(), anchor, { durationMs: 3400, priority: true }); }, 400);
+    setTimeout(() => { if (!this.inUpstairs) return; roaster.sayGated(this, 'Rosalind', this._useName(this._flirtActive || {}, this._pick(BedLines.SLEEP_HOLD)), this._flirtVoice(), anchor, { durationMs: 3400, priority: true }); }, 400);
     setTimeout(() => { if (this.inUpstairs && this._lyingBed) this.sleepUntilMorning(); }, 3800);
   }
 
@@ -3030,12 +3050,30 @@ export class Game {
     const anchor = { x: bedC.x, z: bedC.z };
     const pm = this._flirtActive || { name: 'Rosalind', affinity: 5, _flirtEx: 4, flirty: true };
     this.ui.floaters?.showThinking(anchor);
-    const line = (await this._flirtLLMLine?.(pm, 2, this.settings.adult18, this.player.gender === 'female'))
-      || this._pick(['I grew up two villages east - ran from a dull betrothal and never looked back.', 'Magda took me in years ago. Now I know everyone\'s secrets and keep most of them.', 'A travelling player, once. The road got lonely; here the audience buys me drinks.']);
-    roaster.sayGated(this, 'Rosalind', this._useName(pm, line), this._flirtVoice(), anchor, { durationMs: 4200, priority: true });
+    // 1036: AI-written pillow talk (short, in character), canned bank as the fallback
+    let line = null;
+    try { line = await this._pillowTalkLLM(pm); } catch { line = null; }
+    this.ui.floaters?.hideThinking?.();
+    if (!this.inUpstairs) return;
+    if (!line) line = this._pick(BedLines.PILLOW_TALK);
+    roaster.sayGated(this, 'Rosalind', this._useName(pm, line), this._flirtVoice(), anchor, { durationMs: 4600, priority: true });
     if (pm.affinity != null) pm.affinity = Math.min(8, pm.affinity + 1);
     // after she shares, offer the menu again so the beat can continue
-    setTimeout(() => { if (this.inUpstairs) this._bedroomChoiceMenu(npc, bedC); }, 4600);
+    setTimeout(() => { if (this.inUpstairs) this._bedroomChoiceMenu(npc, bedC); }, 5000);
+  }
+
+  // Pillow talk from the model: one small personal story or a question back, at
+  // most 30 words, no murmurs. Clean or bawdy-but-never-explicit by the 18+ setting.
+  async _pillowTalkLLM(pm) {
+    if (!llm.ready) return null;
+    const adult = !!this.settings.adult18;
+    const sys = `You are Rosalind, a warm, witty barmaid in a fantasy tavern, lying beside the adventurer after a lovely evening. Say ONE short spoken line: share one small personal story from your past, or ask them something about themselves. Maximum 30 words. Dialogue only: no narration, no asterisks, no murmuring or sound effects, no name prefix. ${adult ? 'Tone: intimate, playful and a little cheeky; you may swear mildly, never explicit.' : 'Tone: tender, funny and clean.'}${pm._knowsName ? ` Their name is ${this.playerName()}.` : ''}`;
+    const out = await llm.chat([{ role: 'system', content: sys }, { role: 'user', content: 'Say your pillow talk line.' }], { timeout: 5000 });
+    if (!out) return null;
+    let line = out.split('\n')[0].replace(/\*[^*]*\*/g, '').replace(/^\s*(rosalind\s*[:\-]\s*)?["']*/i, '').replace(/["']*\s*$/, '').trim();
+    const words = line.split(/\s+/).filter(Boolean);
+    if (words.length > 30) line = words.slice(0, 30).join(' ').replace(/[,;:]$/, '') + '.';
+    return line.length > 3 ? line : null;
   }
 
   // 936: the physical toast - raise both served mugs off the counter to meet
@@ -3091,10 +3129,8 @@ export class Game {
       this.requestSave?.();
     }
     const aff = pm?.affinity ?? 6;
-    const warm = adult
-      ? ['Mmm… you\'re trouble, you know that? Stay a while.', 'Gods. Come back to bed - I\'m not nearly done with you.', 'That was worth every drink. Don\'t you dare leave yet.', 'Well. THAT was a morning. Come here, you.']
-      : ['That was lovely. Stay a while?', 'Mmm. Come here, stay a bit longer.', 'I could get used to waking up to you. Stay.'];
-    const cool = ['Well. That happened. *stretches*', 'Not bad, stranger. Not bad at all.', '*yawns* Morning. There\'s water by the bed.'];
+    const warm = adult ? BedLines.AFTERGLOW_WARM_ADULT : BedLines.AFTERGLOW_WARM_CLEAN;
+    const cool = BedLines.AFTERGLOW_COOL;
     return this._useName(pm || {}, aff >= 5 ? this._pick(warm) : this._pick(cool));
   }
 
@@ -3138,20 +3174,7 @@ export class Game {
   // 934: canned "noise from upstairs" quips patrons throw out. The crude bank
   // is 18+-only; the clean bank is used otherwise. Funny, never explicit.
   _bedroomNoiseLines() {
-    const clean = [
-      'Gods, listen to that racket. What ARE they doing up there?',
-      'Someone fetch a mop for the ceiling.',
-      'That\'s either love or a bar brawl. Can\'t tell which.',
-      'Keep it down up there — some of us are trying to drink!',
-    ];
-    const crude = [
-      'Bloody hell, they\'re going at it like rabbits up there.',
-      'Oi! We can HEAR you! Save some for the honeymoon!',
-      'That ceiling\'s about to cave in. Get a room — oh, wait.',
-      'Louder! The dead two towns over haven\'t heard you yet!',
-    ];
-    const bank = this.settings.adult18 ? crude : clean;
-    return bank[Math.floor(Math.random() * bank.length)];
+    return this._pick(this.settings.adult18 ? BedLines.NOISE_CRUDE : BedLines.NOISE_CLEAN);
   }
 
   // A generic tipsy-patron voice for the offscreen noise quips (934), randomly
@@ -3162,11 +3185,12 @@ export class Game {
       : { female: true, vi: 3, pitch: 1.05, rate: 0.98, kokoro: 'af_sarah', kSpeed: 1.0 };
   }
 
-  async _playFadeAudio(ov) {
+  async _playFadeAudio(ov, onDone, sceneMode) {
     this._stopFadeAudio(); // clear any prior run
     let mod;
     try { mod = await import('./sceneAudio.js'); } catch { mod = null; }
     if (!this.inUpstairs) return; // left the room while it loaded
+    if (sceneMode && this._bedScene?.phase !== 'dark') return; // skipped or aborted while it loaded (1037)
     const ctx = { timers: [], nodes: [] };
     this._fadeAudio = ctx;
     const T = (ms, fn) => { const id = setTimeout(() => { if (this._fadeAudio === ctx) fn(); }, ms); ctx.timers.push(id); return id; };
@@ -3179,7 +3203,7 @@ export class Game {
       ctx.nodes.push(h);
       return h;
     };
-    ov.textContent = 'The lantern winks out…';
+    if (!sceneMode) ov.textContent = 'The lantern winks out…'; // the on-screen scene (1037) captions this itself
     // bsc loops as the bed; gb plays once (11.85s)
     const bsc = mod ? play(mod.bscLoop, { loop: true, volume: 0.55 }) : null;
     if (mod) play(mod.gbOnce, { volume: 0.8 });
@@ -3208,6 +3232,7 @@ export class Game {
       if (mod) play(mod.brOnce, { volume: 0.75 });
       // when br finishes, bring the lights back up + morning-after line
       T(BR_LEN + 400, () => {
+        if (onDone) { this._stopFadeAudio(); onDone(); return; } // on-screen scene (1037): it runs its own morning beat
         ov.style.opacity = '0';
         const bp = this.dungeonMeshes?.rosalindBedPos;
         if (bp) roaster.sayGated(this, 'Rosalind', this._afterglow(), this._flirtVoice(), { x: bp.x - 0.7, z: bp.z }, { durationMs: 4000, priority: true });
@@ -7087,7 +7112,7 @@ export class Game {
     // flagged solid for collision (beds are WALL tiles so you can't walk through
     // them). Without this guard the failsafe read that as "embedded in geometry"
     // and ejected the player every second with the 'Freed from the stone' toast.
-    if (this._stuckT >= 1 && p && !p.dead && !this._lyingBed && !this.seatedAt && !this.sittingOnCouch && !this._buyScene && !this._followScene && !this._sceneLock) {
+    if (this._stuckT >= 1 && p && !p.dead && !this._lyingBed && !this.seatedAt && !this.sittingOnCouch && !this._buyScene && !this._danceScene && !this._diceScene && !this._followScene && !this._sceneLock) { // date walks end on a seat inside a collider (1036)
       this._stuckT = 0;
       const embedded = !this.isWalkable(p.pos.x, p.pos.z, 0.25);
       let freedom = 0;
@@ -7254,7 +7279,7 @@ export class Game {
         if (input.wasPressed(`Digit${i + 1}`)) { this.doInteractIndex(i); return; }
       }
     }
-    if (input.wasPressed('Escape') || (kb.pause !== 'Escape' && input.wasPressed(kb.pause))) { this.togglePause(true); return; }
+    if (input.wasPressed('Escape') || (kb.pause !== 'Escape' && input.wasPressed(kb.pause))) { if (!this._bedSceneSkip?.()) { this.togglePause(true); return; } } // Escape skips the bedroom scene (1037)
 
     // ---- systems ----
     // hit-stop dips only the world sim (wdt); camera, UI, audio and the HUD keep real dt
@@ -7573,6 +7598,14 @@ export class Game {
   updateCameraFollow(dt) {
     const p = this.player;
     if (!p) return;
+    if (this._bedCam) { // 1037: the bedroom scene owns the camera
+      const c = this._bedCam;
+      this.camera.position.set(c.px, c.py, c.pz);
+      if (!this._camLook) this._camLook = new THREE.Vector3();
+      this._camLook.set(c.lx, c.ly, c.lz);
+      this.camera.lookAt(c.lx, c.ly, c.lz);
+      return;
+    }
     // pending yaw ease (vendor-facing turn on shop open, restore on close);
     // eases along the shortest arc and retires itself on arrival
     if (this._yawEase) {
@@ -8296,7 +8329,7 @@ export class Game {
       }
       // Lie down in a bed (Obsidian 842b): near any upstairs bed, offer to rest;
       // once lying the prompt is "Get up" (any movement also gets you up).
-      if (!candidate && this.inUpstairs && !this._lyingBed && this.dungeonMeshes.bedPositions) {
+      if (!candidate && this.inUpstairs && !this._lyingBed && !this._bedScene && this.dungeonMeshes.bedPositions) { // no 'Lie down' prompt over the bedroom scene (1037)
         for (const bp of this.dungeonMeshes.bedPositions) {
           if (near(bp.standZ != null ? bp.x : bp.x, bp.standZ != null ? bp.standZ : bp.z, 1.7)) {
             candidate = { label: 'Lie down', icon: '🛏️', action: () => {
@@ -8501,7 +8534,7 @@ export class Game {
     // Solid NPCs (Obsidian 849): the hero can't walk THROUGH tavern folk - a
     // cheap circle push-out against each patron. Skipped while seated/lying or
     // during scripted beats, whose position pins own the hero.
-    if (this.inTavern && !this.inUpstairs && !this.seatedAt && !this.sittingOnCouch && !this._buyScene && this.state === 'playing') {
+    if (this.inTavern && !this.inUpstairs && !this.seatedAt && !this.sittingOnCouch && !this._buyScene && !this._danceScene && this.state === 'playing') {
       const pp = this.player;
       for (const pmc of (this.dungeonMeshes.patronMeshes || [])) {
         const dx = pp.pos.x - pmc.x, dz = pp.pos.z - pmc.z;
@@ -8537,6 +8570,8 @@ export class Game {
     // Ground-floor stair-climb half of the follow scene (923/928): walk to the
     // stairs + climb them before the upstairs transition.
     if (this._stairScene) this._updateStairScene(dt);
+    if (this._bedScene) this._updateBedScene(dt); // 1037: on-screen bedroom scene
+    if (this._danceScene) this._updateDanceScene(dt); // 1036: dance beat
     if (this._downStairScene) this._updateDownStairScene(dt); // walk DOWN (928)
     if (this._descendScene) this._updateDescendScene(dt); // 972: walk down the FIRST-FLOOR flight after arriving
     if (this._cellarDescendScene) this._updateCellarDescendScene(dt); // 971: walk down INTO the cellar
@@ -8764,7 +8799,7 @@ export class Game {
     // hero flat with the head at the headboard; deliberate movement gets up.
     if (this.inUpstairs && this._lyingBed) {
       const b = this._lyingBed, p = this.player;
-      if (Math.abs(p.moveDir.x) > 0.25 || Math.abs(p.moveDir.z) > 0.25) {
+      if (!this._bedSceneBusy?.() && (Math.abs(p.moveDir.x) > 0.25 || Math.abs(p.moveDir.z) > 0.25)) {
         this._standFromBed();
       } else if (p.mesh) {
         // FULL transform lock (Obsidian 846). Two geometry facts drive this:
@@ -9379,3 +9414,6 @@ export class Game {
     }
   }
 }
+
+installBedScene(Game);
+installDateBeats(Game);

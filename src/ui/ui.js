@@ -2838,6 +2838,7 @@ export class UI {
         if (c.followUp) { this.game.followRosalindUpstairs(); return; }
         // "Buy her a drink" (822): not a reply - kick off the walk-to-bar beat.
         if (c.buyDrink) { this.game.buyRosalindDrink(pm); return; }
+        if (c.date) { if (c.date === 'dice') this.game.rosalindDice(pm); else this.game.rosalindDate(c.date, pm); return; } // 1036
         // Dismiss the picker the instant you choose (Obsidian 826/848): her reply
         // plays as a bubble over her head, and flirtSelect itself reveals the next
         // choices AFTER she's actually spoken (onShown-gated) - so the UI just
