@@ -2068,6 +2068,10 @@ export function buildTavernUpstairsInterior(opts = {}) {
   const grid = generateTavernUpstairs().grid;
   const noPillar = new Set([`${U_HOLE.x},${U_HOLE.y}`]);
   for (const [bx, by] of upstairsBedTiles()) noPillar.add(`${bx},${by}`);
+  // A sealed doorway (Rosalind's locked room, an occupied room) is WALL in the
+  // collision grid so the shut door is solid, but drawing a wall block there
+  // buried the door leaf inside it: the room read as having no door at all.
+  for (const r of U_ROOMS) noPillar.add(`${r.doorX},${r.doorRow}`);
   const wallGeo = new THREE.BoxGeometry(TILE, wallH, TILE);
   const wallCapped = cappedWall(wallMat);
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
