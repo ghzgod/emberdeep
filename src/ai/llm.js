@@ -152,6 +152,115 @@ class LLM {
     }
   }
 
+  // Streaming variant (1032): same routing as chat() (Mistral proxy Worker first
+  // when configured, then keyless llm7) but with stream:true. Calls
+  // onText(fullTextSoFar) for every SSE chunk and resolves with the full text,
+  // or null on failure, timeout, empty reply or an abort. `signal` is the
+  // caller's own AbortSignal (the player cancelling); a cancel never counts as
+  // a failure for the circuit breaker. A server that ignores stream:true and
+  // answers plain JSON is read as JSON. Not cached.
+  async chatStream(messages, opts = {}) {
+    const t0 = Date.now();
+    const f0 = this.fails;
+    const out = await this._chatStream(messages, opts);
+    if (out || opts.signal?.aborted) return out;
+    // Streaming refused or unreadable but quickly (a server that rejects
+    // stream:true): one plain non-streaming try with the time left (1032).
+    const left = (opts.timeout || DEFAULT_TIMEOUT) - (Date.now() - t0);
+    if (left < 2500 || !this.ready) return null;
+    this.fails = f0; // one failed turn counts once toward the breaker, not once per attempt (1032)
+    const text = await this.chat(messages, { timeout: left, temperature: opts.temperature, maxTokens: opts.maxTokens, cache: !!opts.cache });
+    if (text && !opts.signal?.aborted) opts.onText?.(text);
+    return opts.signal?.aborted ? null : text;
+  }
+
+  async _chatStream(messages, { onText, signal, timeout = DEFAULT_TIMEOUT, temperature = 0.9, maxTokens = 90, cache = false } = {}) {
+    if (signal?.aborted) return null;
+    // Same cache as chat() (887): a stored answer arrives whole and instantly.
+    const cacheKey = hashStr(JSON.stringify(messages) + `|${temperature}|${maxTokens}`);
+    if (cache) { const hit = this._cacheGet(cacheKey); if (hit != null) { onText?.(hit); return hit; } }
+    if (!this.ready) return null;
+    const ctrl = new AbortController();
+    const onAbort = () => ctrl.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => ctrl.abort(), timeout);
+    const cancelled = () => !!signal?.aborted;
+    const read = async (res) => {
+      const ct = res.headers.get('content-type') || '';
+      if (!/event-stream/i.test(ct) || !res.body) {
+        const data = await res.json().catch(() => null);
+        const text = data?.choices?.[0]?.message?.content;
+        if (typeof text !== 'string' || !text.trim()) return null;
+        onText?.(text);
+        return text.trim();
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '', full = '', done = false;
+      while (!done) {
+        const { value, done: end } = await reader.read();
+        if (end) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop();
+        for (const raw of lines) {
+          const ln = raw.trim();
+          if (!ln.startsWith('data:')) continue;
+          const payload = ln.slice(5).trim();
+          if (payload === '[DONE]') { done = true; break; }
+          let j; try { j = JSON.parse(payload); } catch { continue; }
+          const delta = j?.choices?.[0]?.delta?.content ?? j?.choices?.[0]?.message?.content;
+          if (typeof delta === 'string' && delta) { full += delta; onText?.(full); }
+        }
+      }
+      try { reader.cancel(); } catch { /* already closed */ }
+      return full.trim() || null;
+    };
+    try {
+      const wurl = workerUrl();
+      if (wurl) {
+        const res = await fetch(wurl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ messages, temperature, max_tokens: maxTokens, stream: true }),
+          signal: ctrl.signal,
+          cache: 'no-store',
+        }).catch(() => null);
+        if (cancelled()) return null;
+        if (res && res.ok) {
+          const out = await read(res).catch(() => null);
+          if (cancelled()) return null;
+          if (out) { this.fails = 0; if (cache) this._cachePut(cacheKey, out); return out; }
+        }
+      }
+      for (const model of MODELS) {
+        const res = await fetch(ENDPOINT, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens, stream: true }),
+          signal: ctrl.signal,
+          cache: 'no-store',
+        }).catch(() => null);
+        if (cancelled()) return null;
+        if (!res) break;
+        if (res.status === 503) continue;
+        if (!res.ok) return this._fail();
+        const out = await read(res).catch(() => null);
+        if (cancelled()) return null;
+        if (!out) return this._fail();
+        this.fails = 0;
+        if (cache) this._cachePut(cacheKey, out);
+        return out;
+      }
+      return cancelled() ? null : this._fail();
+    } catch {
+      return cancelled() ? null : this._fail();
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
   _fail() {
     if (++this.fails >= FAIL_LIMIT) { this.mutedUntil = Date.now() + COOLDOWN_MS; this.fails = 0; }
     return null;
@@ -159,3 +268,30 @@ class LLM {
 }
 
 export const llm = new LLM();
+
+// Pull the spoken line out of a streamed, still-incomplete {"line":"...", ...}
+// JSON reply (1032): the text after `"line":"` up to the first unescaped quote,
+// with \" \n \t \\ and \uXXXX unescaped. Returns '' until the line starts.
+export function extractPartialLine(json) {
+  const m = /"line"\s*:\s*"/.exec(json || '');
+  if (!m) return '';
+  let out = '';
+  const src = json;
+  for (let i = m.index + m[0].length; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"') break;
+    if (c !== '\\') { out += c; continue; }
+    const n = src[i + 1];
+    if (n === undefined) break; // escape cut off mid-chunk
+    if (n === 'u') {
+      const hex = src.slice(i + 2, i + 6);
+      if (hex.length < 4) break;
+      out += String.fromCharCode(parseInt(hex, 16) || 63);
+      i += 5;
+    } else {
+      out += n === 'n' ? '\n' : n === 't' ? '\t' : n;
+      i += 1;
+    }
+  }
+  return out;
+}
