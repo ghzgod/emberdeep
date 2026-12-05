@@ -34,24 +34,24 @@ async function loadOne(key, device, progress_callback) {
 
 async function load(key, device) {
   lib = await import('@huggingface/transformers');
-  const files = new Map();
   const progress_callback = (p) => {
     if (p.status === 'progress' && p.total) {
-      files.set(p.file, { loaded: p.loaded || 0, total: p.total });
       self.postMessage({ type: 'progress', file: p.file, loaded: p.loaded || 0, total: p.total });
     }
   };
-  // Attempt chain: the planned model, then the 0.6B on the same device, then the 0.6B on wasm.
+  // Attempt chain: the planned model, then the 0.6B on wasm. A webgpu failure is
+  // usually f16 or session setup, which the 0.6B on webgpu would hit again (1040).
   const tries = [[key, device]];
-  if (key !== '0.6B') tries.push(['0.6B', device]);
   if (device !== 'wasm') tries.push(['0.6B', 'wasm']);
+  else if (key !== '0.6B') tries.push(['0.6B', 'wasm']);
   let last = null;
   for (const [k, d] of tries) {
     try {
+      self.postMessage({ type: 'reset' }); // drop the failed attempt's file totals from the progress sum
       await loadOne(k, d, progress_callback);
       self.postMessage({ type: 'ready', model: k, device: d });
       return;
-    } catch (err) { last = err; tk = null; model = null; files.clear(); }
+    } catch (err) { last = err; tk = null; model = null; }
   }
   throw last || new Error('model load failed');
 }

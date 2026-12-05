@@ -101,7 +101,7 @@ class LLM {
     if (cacheKey) { const hit = this._cacheGet(cacheKey); if (hit != null) return hit; }
     // 1040: on-device model first when loaded; while it loads, errors or times out
     // (null) we continue to the keyless remote path below, then the caller's scripted lines.
-    if (localLLM.ready) {
+    if (localLLM.canServe(maxTokens)) {
       const local = await localLLM.chat(messages, { temperature, maxTokens, timeout: Math.max(timeout * 2, 6000) });
       if (local) {
         if (cacheKey) this._cachePut(cacheKey, local);
