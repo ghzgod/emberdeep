@@ -13,6 +13,32 @@ import { isTouchDevice, isCompactLayout } from '../core/touch.js';
 
 const $ = (id) => document.getElementById(id);
 
+// Write-on-change helpers (TODO 994): per-frame HUD code must not touch the DOM
+// when nothing changed, or every frame dirties style/layout and fires observers.
+// Values are cached on the element itself, so a rebuilt element simply misses.
+function setText(el, v) {
+  const k = `t${v}`;
+  if (el._c === k) return;
+  el._c = k; el.textContent = v;
+}
+function setHtml(el, v) {
+  const k = `h${v}`;
+  if (el._c === k) return;
+  el._c = k; el.innerHTML = v;
+}
+function setHidden(el, on) {
+  if (el.classList.contains('hidden') !== on) el.classList.toggle('hidden', on);
+}
+function setCls(el, cls, on) {
+  if (el.classList.contains(cls) !== on) el.classList.toggle(cls, on);
+}
+function setWidthPct(el, frac) {
+  let v = Math.round(frac * 1000) / 10; // 0.1% steps
+  if (!(v > 0)) v = 0; else if (v > 100) v = 100;
+  if (el._w === v) return;
+  el._w = v; el.style.width = `${v}%`;
+}
+
 // All HTML/CSS UI: screens, HUD, hotbar, inventory, toasts.
 export class UI {
   constructor(game) {
@@ -156,6 +182,20 @@ export class UI {
     this._emberResize = resize;
     window.addEventListener('resize', resize);
     const COUNT = 30;
+    // One pre-rendered ember sprite, drawn scaled + alpha'd instead of building
+    // 30 radial gradients per frame (TODO 994).
+    const SPR = 64;
+    const sprite = document.createElement('canvas');
+    sprite.width = sprite.height = SPR;
+    {
+      const sc = sprite.getContext('2d');
+      const g = sc.createRadialGradient(SPR / 2, SPR / 2, 0, SPR / 2, SPR / 2, SPR / 2);
+      g.addColorStop(0, 'rgba(255, 205, 120, 1)');
+      g.addColorStop(0.5, 'rgba(232, 140, 60, 0.7)');
+      g.addColorStop(1, 'rgba(180, 60, 20, 0)');
+      sc.fillStyle = g;
+      sc.beginPath(); sc.arc(SPR / 2, SPR / 2, SPR / 2, 0, Math.PI * 2); sc.fill();
+    }
     const parts = Array.from({ length: COUNT }, () => this._spawnEmber(canvas, true));
     let last = performance.now();
     const tick = (now) => {
@@ -170,12 +210,7 @@ export class UI {
         if (p.life <= 0 || p.y < -p.size * 2) Object.assign(p, this._spawnEmber(canvas, false));
         const fade = Math.max(0, Math.min(1, p.life / p.maxLife));
         ctx.globalAlpha = fade * p.opacity;
-        const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.size);
-        g.addColorStop(0, 'rgba(255, 205, 120, 1)');
-        g.addColorStop(0.5, 'rgba(232, 140, 60, 0.7)');
-        g.addColorStop(1, 'rgba(180, 60, 20, 0)');
-        ctx.fillStyle = g;
-        ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+        ctx.drawImage(sprite, p.x - p.size, p.y - p.size, p.size * 2, p.size * 2);
       }
       ctx.globalAlpha = 1;
       this._emberRaf = requestAnimationFrame(tick);
@@ -810,11 +845,17 @@ export class UI {
     }, { passive: false });
     canvas.addEventListener('touchend', () => { pinchStart = 0; }, { passive: true });
     this.refreshCharPreview();
+    // cached CSS size (ResizeObserver) so the render loop never reads layout
+    if (typeof ResizeObserver !== 'undefined') {
+      P.ro = new ResizeObserver(() => { P.cw = canvas.clientWidth; P.ch = canvas.clientHeight; });
+      P.ro.observe(canvas);
+    }
+    P.cw = canvas.clientWidth; P.ch = canvas.clientHeight;
     const loop = () => {
       if (this._csPrev !== P) return;
       P.raf = requestAnimationFrame(loop);
       // track CSS size changes (orientation flip, media-query resize)
-      const cw = P.canvas.clientWidth, ch = P.canvas.clientHeight;
+      const cw = P.ro ? P.cw : P.canvas.clientWidth, ch = P.ro ? P.ch : P.canvas.clientHeight;
       if (cw && ch && (cw !== P.w || ch !== P.h)) {
         P.w = cw; P.h = ch;
         P.renderer.setSize(cw, ch, false);
@@ -892,6 +933,7 @@ export class UI {
     const P = this._csPrev;
     if (!P) return;
     cancelAnimationFrame(P.raf);
+    if (P.ro) { P.ro.disconnect(); P.ro = null; }
     this._disposePreviewHero();
     P.renderer.dispose();
     P.renderer.forceContextLoss?.();
@@ -1867,16 +1909,16 @@ export class UI {
 
   showInteract(candidate) {
     const multi = $('interact-multi');
-    if (multi) multi.classList.add('hidden'); // single prompt hides the 946 stack
+    if (multi) setHidden(multi, true); // single prompt hides the 946 stack
     const el = $('interact-prompt');
-    if (!candidate) { el.classList.add('hidden'); return; }
+    if (!candidate) { setHidden(el, true); return; }
     // while an NPC line (subtitle) is up, don't stack the prompt behind it
-    if (!$('subtitle').classList.contains('hidden')) { el.classList.add('hidden'); return; }
+    if (!$('subtitle').classList.contains('hidden')) { setHidden(el, true); return; }
     // Show a device-appropriate action hint: the F key on desktop, "Tap" on
     // touch devices (the whole pill is tappable there).
     const hint = isTouchDevice() ? 'Tap' : 'F';
-    el.innerHTML = `${candidate.icon} ${candidate.label} <span class="key-chip">${hint}</span>`;
-    el.classList.remove('hidden');
+    setHtml(el, `${candidate.icon} ${candidate.label} <span class="key-chip">${hint}</span>`);
+    setHidden(el, false);
   }
 
   // 946: a vertical stack of interact pills when several social options are in
@@ -1886,10 +1928,10 @@ export class UI {
   // per-frame polling doesn't thrash the DOM (and taps stay reliable).
   showInteractMulti(options) {
     const single = $('interact-prompt');
-    if (single) single.classList.add('hidden');
+    if (single) setHidden(single, true);
     const el = $('interact-multi');
     if (!el) return;
-    if (!$('subtitle').classList.contains('hidden')) { el.classList.add('hidden'); return; }
+    if (!$('subtitle').classList.contains('hidden')) { setHidden(el, true); return; }
     const sig = options.map((o) => o.label).join('|');
     if (el._sig !== sig) {
       el._sig = sig;
@@ -1904,7 +1946,7 @@ export class UI {
         el.appendChild(b);
       });
     }
-    el.classList.remove('hidden');
+    setHidden(el, false);
   }
 
   // 925: a small centered choice menu (title + a column of buttons). Used for
@@ -2236,16 +2278,17 @@ export class UI {
       const v = this.vitals;
       const set = (p, len, frac) => {
         const f = Math.max(0, Math.min(1, frac));
-        p.style.strokeDashoffset = (len * (1 - f)).toFixed(1);
+        const o = (len * (1 - f)).toFixed(1);
+        if (p._o !== o) { p._o = o; p.style.strokeDashoffset = o; }
       };
       set(v.hp, v.hpLen, player.hp / player.maxHp);
       set(v.res, v.resLen, player.resource / player.maxResource);
       const { xpForLevel } = this.game.playerModule;
       set(v.xp, v.xpLen, player.xp / xpForLevel(player.level));
       const txt = `${Math.max(0, Math.ceil(player.hp))}/${Math.round(player.maxHp)}`;
-      if (v.text.textContent !== txt) v.text.textContent = txt;
+      setText(v.text, txt);
       const rtxt = `${Math.max(0, Math.floor(player.resource))}/${Math.round(player.maxResource)}`;
-      if (v.resText.textContent !== rtxt) v.resText.textContent = rtxt;
+      setText(v.resText, rtxt);
     }
     const order = player.abilityOrder || [0, 1, 2, 3];
     for (const b of this.cluster) {
@@ -2257,12 +2300,13 @@ export class UI {
         const max = basic.cooldown || 0.45;
         const onCd = cd > 0.02;
         const frac = onCd ? Math.max(0, Math.min(1, cd / max)) : 0;
-        b.ring.style.strokeDashoffset = (b.C * frac).toFixed(1);
+        const off0 = (b.C * frac).toFixed(1);
+        if (b.ring._o !== off0) { b.ring._o = off0; b.ring.style.strokeDashoffset = off0; }
         const canAfford = player.resource >= (basic.basicCost || 0);
-        b.el.classList.toggle('cooling', onCd);
-        b.el.classList.toggle('ready', !onCd && canAfford);
-        b.el.classList.toggle('no-resource', !onCd && !canAfford);
-        b.cdEl.textContent = onCd && cd >= 0.1 ? Math.ceil(cd).toString() : '';
+        setCls(b.el, 'cooling', onCd);
+        setCls(b.el, 'ready', !onCd && canAfford);
+        setCls(b.el, 'no-resource', !onCd && !canAfford);
+        setText(b.cdEl, onCd && cd >= 0.1 ? Math.ceil(cd).toString() : '');
         continue;
       }
       const abIndex = order[b.slot];
@@ -2274,13 +2318,14 @@ export class UI {
       // gold ring depletes as the cooldown recovers: full ring = ready,
       // stroke-dashoffset grows with the remaining fraction.
       const frac = onCd ? Math.max(0, Math.min(1, cd / max)) : 0;
-      b.ring.style.strokeDashoffset = (b.C * frac).toFixed(1);
+      const off1 = (b.C * frac).toFixed(1);
+      if (b.ring._o !== off1) { b.ring._o = off1; b.ring.style.strokeDashoffset = off1; }
       const cost = Math.round(ab.cost * (player.maxResource / player.classDef.resource.max));
       const canAfford = player.resource >= cost;
-      b.el.classList.toggle('cooling', onCd);
-      b.el.classList.toggle('ready', !onCd && canAfford);
-      b.el.classList.toggle('no-resource', !onCd && !canAfford);
-      b.cdEl.textContent = onCd ? Math.ceil(cd).toString() : '';
+      setCls(b.el, 'cooling', onCd);
+      setCls(b.el, 'ready', !onCd && canAfford);
+      setCls(b.el, 'no-resource', !onCd && !canAfford);
+      setText(b.cdEl, onCd ? Math.ceil(cd).toString() : '');
       if (b.iconKey !== ab.icon) { b.iconKey = ab.icon; b.iconEl.innerHTML = svgIcon(ab.icon); }
     }
   }
@@ -2317,20 +2362,21 @@ export class UI {
     this.setLowHealthFx(lowHp);
 
     // Bars carry their NAME, not numbers - the fill level tells the story.
-    $('hp-bar').style.width = `${(player.hp / player.maxHp) * 100}%`;
-    $('hp-text').textContent = 'Health';
-    $('resource-bar').style.width = `${(player.resource / player.maxResource) * 100}%`;
-    $('resource-text').textContent = player.classDef.resource.name;
+    // Every write below is write-on-change (TODO 994).
+    setWidthPct($('hp-bar'), player.hp / player.maxHp);
+    setText($('hp-text'), 'Health');
+    setWidthPct($('resource-bar'), player.resource / player.maxResource);
+    setText($('resource-text'), player.classDef.resource.name);
     const { xpForLevel } = this.game.playerModule;
     const need = xpForLevel(player.level);
-    $('xp-bar').style.width = `${(player.xp / need) * 100}%`;
-    $('xp-text').textContent = 'XP';
+    setWidthPct($('xp-bar'), player.xp / need);
+    setText($('xp-text'), 'XP');
     const pts = player.skillPoints();
     // Level as a small gold ring badge instead of the plain "Lv 7" text the
     // user called ugly (859) - the ringed number reads as "level" on its own.
     const lvHud = `<span class="lv-badge">${player.level}</span>${pts > 0 ? `<span class="lv-pts">✦${pts}</span>` : ''}`;
     if (this._hudLevelHtml !== lvHud) { this._hudLevelHtml = lvHud; $('hud-level').innerHTML = lvHud; }
-    $('hud-gold').innerHTML = `${player.gold} <span class="coin-stack"><span class="coin"></span><span class="coin c2"></span></span>`;
+    setHtml($('hud-gold'), `${player.gold} <span class="coin-stack"><span class="coin"></span><span class="coin c2"></span></span>`);
     const potHud = `${player.potions} ${svgIcon('flask')}`;
     if (this._hudPotionsHtml !== potHud) { this._hudPotionsHtml = potHud; $('hud-potions').innerHTML = potHud; }
     // potion buttons stay visible always; grayed out (and inert) when there's
@@ -2338,7 +2384,7 @@ export class UI {
     // vanishes -- the player always knows where it is, just not usable yet.
     const canDrink = player.hp < player.maxHp - 1 && player.potions > 0;
     if (this.potionBtn) {
-      this.potionBtn.el.classList.toggle('disabled', !canDrink);
+      setCls(this.potionBtn.el, 'disabled', !canDrink);
       const pc = String(player.potions);
       if (this.potionBtn.countEl.textContent !== pc) this.potionBtn.countEl.textContent = pc;
     }
@@ -2346,12 +2392,13 @@ export class UI {
     const playersEl = $('hud-players');
     const count = this.game.roomPlayerCount();
     if (count > 0) {
-      playersEl.classList.remove('hidden');
+      setHidden(playersEl, false);
       const room = this.game.roomName();
-      playersEl.textContent = room ? `${room} · ${count}` : `Online (${count})`;
-      playersEl.title = room ? `Room ${room} — ${count} heroes` : `${count} heroes in this room`;
+      setText(playersEl, room ? `${room} · ${count}` : `Online (${count})`);
+      const ttl = room ? `Room ${room} — ${count} heroes` : `${count} heroes in this room`;
+      if (playersEl.title !== ttl) playersEl.title = ttl;
     } else {
-      playersEl.classList.add('hidden');
+      setHidden(playersEl, true);
     }
     // floorLabelText() returns a single string that's sometimes "<emoji> Title"
     // (town/tavern/depths) and sometimes just "Title" (in-Act dungeon floors).
@@ -2362,18 +2409,18 @@ export class UI {
     const floorM = floorText.match(/^(\S+)\s+(.*)$/);
     const floorIconEl = $('hud-floor-icon');
     if (floorM && !/[A-Za-z0-9]/.test(floorM[1])) {
-      floorIconEl.textContent = floorM[1];
-      floorIconEl.classList.remove('hidden');
-      $('hud-floor').textContent = floorM[2];
+      setText(floorIconEl, floorM[1]);
+      setHidden(floorIconEl, false);
+      setText($('hud-floor'), floorM[2]);
     } else {
-      floorIconEl.classList.add('hidden');
-      $('hud-floor').textContent = floorText;
+      setHidden(floorIconEl, true);
+      setText($('hud-floor'), floorText);
     }
 
     // stairs seal progress
     const clearEl = $('hud-clear');
     if (this.game.inTown || !this.game.dungeon?.stairs) {
-      clearEl.textContent = '';
+      setText(clearEl, '');
     } else if (this.game.stairsLocked()) {
       // Show how many are LEFT to clear before the stairs down open, so the
       // objective reads as a countdown to the next floor rather than a tally.
@@ -2382,27 +2429,27 @@ export class UI {
       const parts = [];
       if (left > 0) parts.push(`${left} to slay`);
       if (eliteLeft) parts.push('elite alive');
-      clearEl.innerHTML = `${svgIcon('lock')} ${parts.length ? `${parts.join(' · ')} to open the stairs` : 'clear the floor'}`;
-      clearEl.className = 'sealed';
+      setHtml(clearEl, `${svgIcon('lock')} ${parts.length ? `${parts.join(' · ')} to open the stairs` : 'clear the floor'}`);
+      if (clearEl.className !== 'sealed') clearEl.className = 'sealed';
     } else {
-      clearEl.innerHTML = `${svgIcon('unlock')} Stairs open, descend when ready`;
-      clearEl.className = 'open';
+      setHtml(clearEl, `${svgIcon('unlock')} Stairs open, descend when ready`);
+      if (clearEl.className !== 'open') clearEl.className = 'open';
     }
-    $('hud-quest').textContent = this.game.currentObjectiveText();
+    setText($('hud-quest'), this.game.currentObjectiveText());
     // Touch ability wheel is a dungeon tool: fade it in town (no combat there)
     // and while an interact/descend prompt is up so it never sits under it.
-    document.body.classList.toggle('in-town', !!this.game.inTown);
-    document.body.classList.toggle('show-interact', !$('interact-prompt').classList.contains('hidden'));
+    setCls(document.body, 'in-town', !!this.game.inTown);
+    setCls(document.body, 'show-interact', !$('interact-prompt').classList.contains('hidden'));
 
     // anti-cheat lockout countdown banner
     const cl = $('cheat-lock');
     const lockLeft = (this.game.cheatLockUntil || 0) - performance.now();
     if (lockLeft > 0) {
       const s = Math.ceil(lockLeft / 1000);
-      cl.classList.remove('hidden');
-      cl.innerHTML = `${svgIcon('ban')} CHEATING DETECTED<div class="cl-sub">Frozen — ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}</div>`;
-    } else if (!cl.classList.contains('hidden')) {
-      cl.classList.add('hidden');
+      setHidden(cl, false);
+      setHtml(cl, `${svgIcon('ban')} CHEATING DETECTED<div class="cl-sub">Frozen — ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}</div>`);
+    } else {
+      setHidden(cl, true);
     }
 
     // Both layouts (touch corner cluster AND the desktop bottom-center row)
@@ -2412,8 +2459,8 @@ export class UI {
 
     const bossWrap = $('boss-bar-wrap');
     if (boss && !boss.dead) {
-      $('boss-name').textContent = boss.name;
-      $('boss-bar').style.width = `${(boss.hp / boss.maxHp) * 100}%`;
+      setText($('boss-name'), boss.name);
+      setWidthPct($('boss-bar'), boss.hp / boss.maxHp);
       // World-anchor the bar just above the boss's head instead of pinning it to
       // the top of the screen: project the top of the boss (ground pos.y + a
       // head-height offset scaled by its footprint) to screen every frame and
@@ -2423,22 +2470,34 @@ export class UI {
       const headY = (boss.pos.y || 0) + 3.6 + (boss.radius || 1) * 1.6;
       const s = this.floaters.worldToScreen(boss.pos.x, headY, boss.pos.z);
       if (!s.onScreen) {
-        bossWrap.classList.add('hidden');
+        setHidden(bossWrap, true);
       } else {
-        bossWrap.classList.remove('hidden');
-        const w = bossWrap.offsetWidth || 320;
-        const h = bossWrap.offsetHeight || 40;
+        // Size is cached (ResizeObserver) - no layout reads in the per-frame path.
+        if (!this._bossRO && typeof ResizeObserver !== 'undefined') {
+          this._bossRO = new ResizeObserver(() => {
+            this._bossW = bossWrap.offsetWidth; this._bossH = bossWrap.offsetHeight;
+          });
+          this._bossRO.observe(bossWrap);
+        }
+        if (bossWrap.classList.contains('hidden')) {
+          bossWrap.classList.remove('hidden');
+          // just shown: measure once (RO fires next frame, this covers the first)
+          this._bossW = bossWrap.offsetWidth; this._bossH = bossWrap.offsetHeight;
+        }
+        const w = this._bossW || 320;
+        const h = this._bossH || 40;
         const half = w / 2;
         const pad = 8;
         // clamp horizontal centre so the width-constrained bar never runs off
         // either edge; clamp vertical so it never rides above the top HUD.
         const cx = Math.max(half + pad, Math.min(window.innerWidth - half - pad, s.x));
         const cy = Math.max(pad + h, Math.min(window.innerHeight - pad, s.y));
-        bossWrap.style.left = `${cx}px`;
-        bossWrap.style.top = `${cy}px`;
+        // left/top are 0 in CSS; position purely by transform (compositor only)
+        const tf = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0) translate(-50%, -100%)`;
+        if (bossWrap._tf !== tf) { bossWrap._tf = tf; bossWrap.style.transform = tf; }
       }
     } else {
-      bossWrap.classList.add('hidden');
+      setHidden(bossWrap, true);
     }
   }
 

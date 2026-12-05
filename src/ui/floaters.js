@@ -8,6 +8,17 @@ const FADE = 1.0;          // last seconds spent fading out
 const LINE = 22;           // px between stacked lines
 const MAX = 40;            // hard cap on live floaters
 
+// Position via the individual `translate` property (compositor-only, composes
+// with the CSS `transform: translate(-50%,-50%)` centering and its keyframes)
+// instead of left/top, which forces layout (TODO 994). left/top are 0 in CSS.
+function put(el, x, y) {
+  const v = `${x.toFixed(1)}px ${y.toFixed(1)}px`;
+  if (el._p !== v) { el._p = v; el.style.translate = v; }
+}
+function setOpacity(el, v) {
+  if (el._o !== v) { el._o = v; el.style.opacity = v; }
+}
+
 export class Floaters {
   constructor(camera) {
     this.camera = camera;
@@ -37,9 +48,10 @@ export class Floaters {
       el.className = 'floater speak-soon';
       el.innerHTML = '<span></span><span></span><span></span>';
       this.container.appendChild(el);
-      this._think = { el };
+      this._think = { el, w: 0 };
     }
     this._think.anchor = worldPos;
+    this._think.w = this._think.el.offsetWidth; // measured once, never per frame
     this.placeThink();
   }
 
@@ -77,6 +89,7 @@ export class Floaters {
     s.tx.textContent = text || '';
     s.until = (this._now || 0) + durationMs / 1000;
     s.el.classList.remove('fading');
+    s.w = s.el.offsetWidth; // cached: text only changes here, never per frame
     this.placeSpeech(s);
   }
 
@@ -96,16 +109,15 @@ export class Floaters {
     if (!s || !s.anchor) return;
     // ~2.4 units above the anchor origin - clears the head and any hat
     this._v.set(s.anchor.x, (s.anchor.y ?? 0) + 2.4, s.anchor.z).project(this.camera);
-    if (this._v.z > 1) { s.el.style.opacity = '0'; return; }
-    s.el.style.opacity = '';
+    if (this._v.z > 1) { setOpacity(s.el, '0'); return; }
+    setOpacity(s.el, '');
     // Edge-aware clamp (869): the bubble is centered on the speaker, so an NPC
     // near a screen edge (portrait especially) had half its caption cut off.
     // Clamp the center so the full bubble stays on-screen.
     let px = (this._v.x * 0.5 + 0.5) * window.innerWidth;
-    const half = (s.el.offsetWidth || 0) / 2;
+    const half = (s.w || 0) / 2;
     if (half) px = Math.min(window.innerWidth - 8 - half, Math.max(8 + half, px));
-    s.el.style.left = `${px}px`;
-    s.el.style.top = `${(-this._v.y * 0.5 + 0.5) * window.innerHeight}px`;
+    put(s.el, px, (-this._v.y * 0.5 + 0.5) * window.innerHeight);
   }
 
   placeThink() {
@@ -116,14 +128,13 @@ export class Floaters {
     this._v.set(t.anchor.x, (t.anchor.y ?? 0) + 2.0, t.anchor.z).project(this.camera);
     // Hide when the anchor is behind the camera (project z > 1) so the bubble
     // doesn't flip to the wrong side of the screen.
-    if (this._v.z > 1) { t.el.style.opacity = '0'; return; }
-    t.el.style.opacity = '1';
+    if (this._v.z > 1) { setOpacity(t.el, '0'); return; }
+    setOpacity(t.el, '1');
     // same edge clamp as the speech bubble (869)
     let tx = (this._v.x * 0.5 + 0.5) * window.innerWidth;
-    const th = (t.el.offsetWidth || 0) / 2;
+    const th = (t.w || 0) / 2;
     if (th) tx = Math.min(window.innerWidth - 8 - th, Math.max(8 + th, tx));
-    t.el.style.left = `${tx}px`;
-    t.el.style.top = `${(-this._v.y * 0.5 + 0.5) * window.innerHeight}px`;
+    put(t.el, tx, (-this._v.y * 0.5 + 0.5) * window.innerHeight);
   }
 
   // Project a world point to screen pixels, reusing the same math the floaters
@@ -176,8 +187,7 @@ export class Floaters {
     const age = f.life - f.t;
     const rise = Math.min(age, 1.2) * 24;   // gentle upward drift over ~1.2s, then holds
     const sy = (-this._v.y * 0.5 + 0.5) * window.innerHeight - f.baseY - rise;
-    f.el.style.left = `${sx}px`;
-    f.el.style.top = `${sy}px`;
+    put(f.el, sx, sy);
   }
 
   update(dt) {
@@ -188,7 +198,7 @@ export class Floaters {
       const f = this.active[i];
       f.t -= dt;
       if (f.t <= 0) { f.el.remove(); this.active.splice(i, 1); continue; }
-      f.el.style.opacity = f.t < FADE ? (f.t / FADE).toFixed(2) : '1';
+      setOpacity(f.el, f.t < FADE ? (f.t / FADE).toFixed(2) : '1');
       this.place(f);
     }
     // The "speaking soon" pill's dots pulse via CSS keyframes (staggered
@@ -202,7 +212,7 @@ export class Floaters {
       for (const [k, s] of this._speeches) {
         const left = s.until - this._now;
         if (left <= 0) { s.el.remove(); this._speeches.delete(k); continue; }
-        s.el.style.opacity = left < FADE ? (left / FADE).toFixed(2) : '';
+        setOpacity(s.el, left < FADE ? (left / FADE).toFixed(2) : '');
         this.placeSpeech(s);
       }
     }

@@ -19,6 +19,20 @@ export class Minimap {
     this.explored = Array.from({ length: dungeon.size }, () =>
       new Array(dungeon.size).fill(!!dungeon.town));
     this._orient = undefined; // re-seed the smoothed map orientation next draw
+    // Per-tile colour table, built once (no string keys / branching per frame).
+    const n = dungeon.size;
+    this.colors = new Array(n * n);
+    for (let y = 0; y < n; y++) {
+      for (let x = 0; x < n; x++) this.colors[y * n + x] = this.tileColor(dungeon.grid[y]?.[x], x, y);
+    }
+    // Offscreen layer holding the explored tiles (+ stairs, vendors, portal);
+    // re-rendered only when exploration changes, not every frame (TODO 994).
+    if (!this.layer) this.layer = document.createElement('canvas');
+    this.layerScale = 2; // supersample so the rotated blit stays crisp
+    this.layer.width = Math.ceil(this.canvas.width * this.layerScale);
+    this.layer.height = Math.ceil(this.canvas.height * this.layerScale);
+    this._layerDirty = true;
+    this._lastTx = this._lastTy = -1;
   }
 
   // colors mirror the actual ground: grass/cobble in town, themed stone below
@@ -45,12 +59,62 @@ export class Minimap {
   revealAround(px, pz, radius = 6) {
     if (!this.dungeon) return;
     const tx = Math.floor(px / TILE), ty = Math.floor(pz / TILE);
+    // same tile as last call: nothing new can be revealed
+    if (tx === this._lastTx && ty === this._lastTy && radius === this._lastR) return;
+    this._lastTx = tx; this._lastTy = ty; this._lastR = radius;
     const n = this.dungeon.size;
     for (let y = Math.max(0, ty - radius); y < Math.min(n, ty + radius + 1); y++) {
       for (let x = Math.max(0, tx - radius); x < Math.min(n, tx + radius + 1); x++) {
-        if ((x - tx) ** 2 + (y - ty) ** 2 <= radius * radius) this.explored[y][x] = true;
+        if ((x - tx) ** 2 + (y - ty) ** 2 <= radius * radius && !this.explored[y][x]) {
+          this.explored[y][x] = true;
+          this._layerDirty = true;
+        }
       }
     }
+  }
+
+  // Redraw the static explored-tile layer (tiles, stairs, town markers) in map
+  // pixel space (s px per tile), same fills/order the per-frame loop used.
+  renderLayer(s) {
+    const n = this.dungeon.size;
+    const lc = this.layer.getContext('2d');
+    lc.setTransform(1, 0, 0, 1, 0, 0);
+    lc.clearRect(0, 0, this.layer.width, this.layer.height);
+    lc.setTransform(this.layerScale, 0, 0, this.layerScale, 0, 0);
+    let last = null;
+    for (let y = 0; y < n; y++) {
+      const row = this.explored[y];
+      if (!row) continue;
+      for (let x = 0; x < n; x++) {
+        if (!row[x]) continue;
+        const color = this.colors[y * n + x];
+        if (!color) continue;
+        if (color !== last) { lc.fillStyle = color; last = color; }
+        lc.fillRect(x * s, y * s, s + 0.6, s + 0.6);
+      }
+    }
+    if (this.dungeon.stairs) {
+      const st = this.dungeon.stairs;
+      if (this.explored[st.y]?.[st.x]) {
+        lc.fillStyle = '#e8c05a';
+        lc.fillRect(st.x * s - 1, st.y * s - 1, s + 2, s + 2);
+      }
+    }
+    if (this.dungeon.town) {
+      // vendor markers in the game palette: blood, parchment, deep purple
+      const colors = { potions: '#b33939', gear: '#d8cbb0', mystery: '#8a5fc8' };
+      for (const v of this.dungeon.vendors || []) {
+        lc.fillStyle = colors[v.type] || '#d8cbb0';
+        lc.fillRect(v.x * s - 2, v.y * s - 2, s + 4, s + 4);
+      }
+      if (this.dungeon.portal) {
+        lc.fillStyle = '#8a5fc8';
+        lc.beginPath();
+        lc.arc(this.dungeon.portal.x * s + s / 2, this.dungeon.portal.y * s + s / 2, 4, 0, Math.PI * 2);
+        lc.fill();
+      }
+    }
+    this._layerDirty = false;
   }
 
   // Is the tile at (tx,ty) walkable (open) for corridor detection?
@@ -129,39 +193,13 @@ export class Minimap {
     ctx.rotate(orient);
     ctx.translate(-px, -pz);
 
-    for (let y = 0; y < n; y++) {
-      for (let x = 0; x < n; x++) {
-        if (!this.explored[y]?.[x]) continue;
-        const t = this.dungeon.grid[y]?.[x];
-        const color = this.tileColor(t, x, y);
-        if (!color) continue;
-        ctx.fillStyle = color;
-        ctx.fillRect(x * s, y * s, s + 0.6, s + 0.6);
-      }
+    if (this.layer.width !== Math.ceil(canvas.width * this.layerScale)) {
+      this.layer.width = Math.ceil(canvas.width * this.layerScale);
+      this.layer.height = Math.ceil(canvas.height * this.layerScale);
+      this._layerDirty = true;
     }
-
-    if (this.dungeon.stairs) {
-      const st = this.dungeon.stairs;
-      if (this.explored[st.y]?.[st.x]) {
-        ctx.fillStyle = '#e8c05a';
-        ctx.fillRect(st.x * s - 1, st.y * s - 1, s + 2, s + 2);
-      }
-    }
-
-    if (this.dungeon.town) {
-      // vendor markers in the game palette: blood, parchment, deep purple
-      const colors = { potions: '#b33939', gear: '#d8cbb0', mystery: '#8a5fc8' };
-      for (const v of this.dungeon.vendors || []) {
-        ctx.fillStyle = colors[v.type] || '#d8cbb0';
-        ctx.fillRect(v.x * s - 2, v.y * s - 2, s + 4, s + 4);
-      }
-      if (this.dungeon.portal) {
-        ctx.fillStyle = '#8a5fc8';
-        ctx.beginPath();
-        ctx.arc(this.dungeon.portal.x * s + s / 2, this.dungeon.portal.y * s + s / 2, 4, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
+    if (this._layerDirty) this.renderLayer(s);
+    ctx.drawImage(this.layer, 0, 0, this.layer.width / this.layerScale, this.layer.height / this.layerScale);
     ctx.restore();
 
     // player arrow at the fixed centre, pointing where the player actually FACES

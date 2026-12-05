@@ -513,8 +513,8 @@ body.touch-mode #minimap.mm-active { opacity: 1; }
    Name renders above the bar. Width is capped so a long boss name stays
    readable without stretching across the screen. */
 #boss-bar-wrap {
-  position: absolute; left: 50%; top: 206px;
-  transform: translate(-50%, -100%);
+  position: absolute; left: 0; top: 0; /* JS sets transform: translate3d(cx,cy,0) translate(-50%,-100%) */
+  transform: translate(50vw, 206px) translate(-50%, -100%);
   width: min(46vw, 320px); text-align: center; pointer-events: none;
 }
 #boss-name { font-size: 16px; color: #d9a0ff; text-shadow: 0 1px 2px #000; letter-spacing: 2px; }
@@ -944,7 +944,8 @@ body.touch-mode #interact-multi { bottom: 44px; }
    pill ("Return to Embervale") - the action always wins the z-fight (863). */
 #floaters { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 9; }
 .floater {
-  position: absolute; font-size: 17px; font-weight: bold; color: #fff;
+  position: absolute; left: 0; top: 0; /* JS positions via the `translate` property */
+  font-size: 17px; font-weight: bold; color: #fff;
   text-shadow: 0 2px 3px #000, 0 0 6px rgba(0,0,0,0.6); transform: translate(-50%, -50%);
   animation: float-up 0.9s ease-out forwards; white-space: nowrap;
 }
@@ -2285,3 +2286,47 @@ body:has(.overlay.visible) #touch-ui { display: none !important; }
   border: 1px solid var(--panel-border); border-radius: 6px; padding: 6px 12px;
 }
 .input-error { border-color: #e0564a !important; box-shadow: 0 0 0 2px rgba(224,86,74,0.35); }
+
+/* ---------- perf-lite (TODO 995) ----------
+   Toggled on <body> by game.js for low quality and touch devices. Over a WebGL
+   canvas, backdrop-filter / filter / blurred multi-layer shadows force extra
+   compositing passes and repaints (mobile frame-rate killer). Everything here
+   is scoped to body.perf-lite, so desktop high quality is unchanged. Shadows
+   become none, or one hard 1px shadow where legibility needs it. */
+body.perf-lite :is(#relic-reveal, #buy-confirm, #destroy-modal, #confirm-modal, #act-select, #inspect-panel, #item-actions, #chat, .overlay) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+body.perf-lite #title-screen::after { filter: none !important; }
+
+/* gameplay HUD, controls, floaters, bubbles, chat, modals: no filters, no glow shadows */
+body.perf-lite :is(#hud, #hotbar, #touch-ui, #floaters, #minimap, #boss-bar-wrap, #chat, #subtitle, #interact-prompt, #interact-multi, #floor-banner, #cheat-lock, #relic-reveal, #buy-confirm, #destroy-modal, #confirm-modal, #act-select, #inspect-panel, #item-actions),
+body.perf-lite :is(#hud, #hotbar, #touch-ui, #floaters, #minimap, #boss-bar-wrap, #chat, #subtitle, #interact-prompt, #interact-multi, #floor-banner, #cheat-lock, #relic-reveal, #buy-confirm, #destroy-modal, #confirm-modal, #act-select, #inspect-panel, #item-actions) * {
+  filter: none !important;
+  text-shadow: 0 1px 1px #000 !important;
+}
+body.perf-lite :is(#hud, #hotbar, #touch-ui, #floaters, #minimap, #boss-bar-wrap, #chat, #subtitle, #interact-prompt, #interact-multi, #floor-banner, #cheat-lock, #relic-reveal, #buy-confirm, #destroy-modal, #confirm-modal, #act-select, #inspect-panel, #item-actions):not(:focus-visible),
+body.perf-lite :is(#hud, #hotbar, #touch-ui, #floaters, #minimap, #boss-bar-wrap, #chat, #subtitle, #interact-prompt, #interact-multi, #floor-banner, #cheat-lock, #relic-reveal, #buy-confirm, #destroy-modal, #confirm-modal, #act-select, #inspect-panel, #item-actions) *:not(:focus-visible):not(.input-error) {
+  box-shadow: none !important;
+}
+/* keep a single cheap keyline where a bar/button edge relied on its shadow */
+body.perf-lite #hud .bar-wrap.bar-wrap,
+body.perf-lite #boss-bar-wrap .bar-wrap.bar-wrap { box-shadow: 0 0 0 1px #241505 !important; }
+body.perf-lite #floaters .floater.speech-bubble.floater,
+body.perf-lite #floaters .floater.speak-soon.floater { box-shadow: 0 0 0 1px rgba(0,0,0,0.6) !important; }
+/* state that the removed filters conveyed, restated with opacity */
+body.perf-lite .act-btn.no-resource { opacity: 0.6; }
+body.perf-lite .act-btn.act-potion.disabled .act-ring { opacity: 0.6; }
+/* low-health pulse without box-shadow / filter animation */
+body.perf-lite.low-hp .act-potion { animation: low-hp-lite-border 1.05s ease-in-out infinite; }
+body.perf-lite.low-hp #hp-bar-wrap { animation: low-hp-lite-border 1.05s ease-in-out infinite; }
+body.perf-lite.low-hp #touch-vitals .tv-hp,
+body.perf-lite.low-hp .bar.hp { animation: low-hp-lite-fade 1.05s ease-in-out infinite; }
+@keyframes low-hp-lite-border {
+  0%, 100% { border-color: rgba(232,192,90,0.75); }
+  50% { border-color: #ff6b57; }
+}
+@keyframes low-hp-lite-fade {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.6; }
+}
