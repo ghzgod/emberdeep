@@ -205,11 +205,22 @@ export class Game {
     const clampZoom = (z) => Math.min(this.inTavern ? 0.95 : 1.5, Math.max(0.12, z));
     window.addEventListener('wheel', (e) => {
       if (this.state !== 'playing') return;
+      // a scrollable HUD panel (chat log, lists) keeps its native scroll
+      for (let el = e.target; el && el !== document.body; el = el.parentElement) {
+        if (el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY)) return;
+      }
+      // A sideways two-finger trackpad swipe orbits the camera, and the event
+      // is consumed so the browser never reads it as a swipe-back off the site.
+      e.preventDefault();
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        if (!this._sceneLock) { this.camYaw += e.deltaX * 0.006; this._yawManualT = 3; this._yawEase = null; }
+        return;
+      }
       this.camZoom = clampZoom(this.camZoom * (1 + e.deltaY * 0.0011));
       this.settings.camZoom = +this.camZoom.toFixed(3);
       clearTimeout(this._zoomSaveT); // debounced write, not one per wheel tick
       this._zoomSaveT = setTimeout(() => this.saveSettings(), 800);
-    }, { passive: true });
+    }, { passive: false });
     this._pinch = null;
     window.addEventListener('touchstart', (e) => {
       if (e.touches.length === 2) this._pinch = Math.hypot(

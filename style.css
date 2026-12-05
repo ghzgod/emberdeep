@@ -35,7 +35,8 @@ body {
 }
 input, textarea { -webkit-user-select: text; user-select: text; }
 button { touch-action: manipulation; }
-html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+/* overscroll-behavior: no swipe-back history navigation or pull-to-refresh while playing */
+html, body { width: 100%; height: 100%; overflow: hidden; background: #000; overscroll-behavior: none; }
 #app { position: relative; width: 100%; height: 100%; }
 #game-canvas { display: block; width: 100%; height: 100%; }
 .hidden { display: none !important; }
