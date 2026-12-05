@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
+import { clone as skeletonClone } from 'three/examples/jsm/utils/SkeletonUtils.js';
 
 // Modeled enemy visuals: CC0 GLB creatures (KayKit Skeletons + Quaternius
 // creatures, see public/models/enemies/) replacing the old procedural boxes.
@@ -191,14 +192,16 @@ loader.setMeshoptDecoder(MeshoptDecoder);
 // ever have one live instance: they mount the pristine gltf.scene directly.
 const SINGLETON_MODEL_KEYS = new Set(['bossAct5']);
 
-// Per-INSTANCE parse instead of SkeletonUtils.clone. The dragon proved that
-// cloning these meshopt/quantized skinned rigs can produce meshes that measure
-// correctly but render NOTHING (GPU bone texture never populated) - and the
-// same failure hits regular mob clones on some player GPUs: the overhead HP
-// bar (a Sprite on the same group) draws while the creature body does not.
-// A pristine parsed scene always renders, so each instance gets its own parse
-// from a cached ArrayBuffer. Slightly more memory per live enemy; floors load
-// behind the async loading screen, so the extra parse time is absorbed there.
+// Loading model (perf pass): every regular type parses its GLB ONCE (cached
+// promise per file, below) and each enemy mounts a SkeletonUtils.clone of the
+// cached scene. Geometry, materials and textures are shared across every
+// instance and flagged userData.shared = true so floor teardown never
+// disposes them. Only per-clone data (the Skeleton's bone texture, the
+// AnimationMixer) is per enemy.
+//
+// The one exception is SINGLETON_MODEL_KEYS (the dragon): a clone of that rig
+// measured right but rendered nothing, so it still gets a fresh parse per
+// instance (one live at a time), and its resources are NOT flagged shared.
 const glbBufferCache = new Map(); // url -> Promise<ArrayBuffer>
 
 function loadGlbBuffer(url) {
@@ -219,14 +222,9 @@ function parseGltfInstance(url) {
   );
 }
 
-// Texture dedupe across per-instance parses. Each parse (the invisibility
-// fix above; geometry/skeletons MUST stay per-instance) also decodes its own
-// copy of the same atlas texture, so 45 live mobs meant 45 identical GPU
-// uploads of one image. The first parse of a file donates its textures to
-// this module-level cache; every later parse swaps its freshly decoded
-// duplicates for the shared instances (keyed by file + material + slot,
-// since per-parse image objects are distinct and can't key anything) and
-// disposes the duplicates before they ever upload.
+// Texture dedupe for the owned (singleton) path: each fresh parse decodes its
+// own copy of the atlas, so the first parse donates its textures here and
+// later parses swap in the shared instance (flagged shared, never disposed).
 const sharedTextureCache = new Map(); // `${file}#${materialName}#${slot}` -> THREE.Texture
 const TEXTURE_SLOTS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap'];
 
@@ -237,6 +235,7 @@ function dedupeMaterialTextures(file, material) {
     const key = `${file}#${material.name || ''}#${slot}`;
     const cached = sharedTextureCache.get(key);
     if (!cached) {
+      tex.userData.shared = true;
       sharedTextureCache.set(key, tex);
     } else if (cached !== tex) {
       material[slot] = cached;
@@ -244,6 +243,130 @@ function dedupeMaterialTextures(file, material) {
       material.needsUpdate = true;
     }
   }
+}
+
+const _Vtmp = new THREE.Vector3();
+const _lkHead = new THREE.Vector3();
+const _lkTo = new THREE.Vector3();
+const _Z_AXIS = new THREE.Vector3(0, 0, 1);
+const _lkInv = new THREE.Quaternion();
+const _lkWorld = new THREE.Quaternion();
+const _Mtmp = new THREE.Matrix4();
+
+// One-time work on a freshly parsed gltf: whiten bone atlases, flag shared
+// resources, measure the rig (raw bounds), and give every skinned mesh a
+// generous fixed culling sphere (stored in mesh-local space on userData so
+// SkeletonUtils.clone carries it to every clone).
+function prepareGltf(file, modelKey, gltf, owned) {
+  const scene = gltf.scene;
+  scene.updateMatrixWorld(true);
+  let hasRenderableMesh = false;
+  const mats = new Set();
+  scene.traverse((o) => {
+    if (!o.isMesh) return;
+    if (!hasRenderableMesh && o.geometry?.getAttribute?.('position')?.count > 0) hasRenderableMesh = true;
+    if (!owned && o.geometry) o.geometry.userData.shared = true;
+    if (o.material) mats.add(o.material);
+  });
+  for (const m of mats) {
+    if (owned) dedupeMaterialTextures(file, m);
+    // skeleton-family rigs: swap the shared bone atlas for the whitened one
+    // (see whitenedBoneTexture above) so bone reads white, not warm cream.
+    // Keyed to the material named "skeleton" so the "Glow" eye is untouched.
+    if (SKELETON_BONE_KEYS.has(modelKey) && m.map && /skeleton/i.test(m.name || '')) {
+      const white = whitenedBoneTexture(file, m.map);
+      if (white) { m.map = white; m.needsUpdate = true; }
+    }
+    if (!owned) {
+      m.userData.shared = true;
+      for (const slot of TEXTURE_SLOTS) if (m[slot]) m[slot].userData.shared = true;
+    }
+  }
+  const box = new THREE.Box3().setFromObject(scene);
+  const size = new THREE.Vector3();
+  box.getSize(size);
+  const ok = hasRenderableMesh && size.length() >= 1e-4 && Number.isFinite(size.length());
+  if (ok) {
+    // Generous bind-pose-derived sphere: half-diagonal x2 plus padding for
+    // animation reach (attack lunges, wing/limb swings) so nothing pops.
+    const center = box.getCenter(new THREE.Vector3());
+    const radius = size.length() * 0.5 * 2.0 + Math.max(size.x, size.y, size.z) * 0.4;
+    scene.traverse((o) => {
+      if (!o.isSkinnedMesh) return;
+      _Mtmp.copy(o.matrixWorld).invert();
+      _Vtmp.copy(center).applyMatrix4(_Mtmp);
+      const sc = o.matrixWorld.getMaxScaleOnAxis() || 1;
+      o.userData.cullSphere = [_Vtmp.x, _Vtmp.y, _Vtmp.z, radius / sc];
+    });
+  }
+  return { gltf, box, size, ok };
+}
+
+// SkeletonUtils.clone gives every skinned mesh its own Skeleton, and each
+// Skeleton owns a bone DataTexture (one GPU texture per skinned mesh per enemy;
+// ~9 per enemy on the multi-part KayKit rigs). Meshes of one rig that bind the
+// same bones with the same inverse bind matrices can share a single Skeleton
+// (the renderer updates a skeleton once per frame), so rebind duplicates to the
+// first equivalent one. Cuts per-enemy bone textures to one per rig.
+function sameRig(a, b) {
+  if (a.bones.length !== b.bones.length) return false;
+  for (let i = 0; i < a.bones.length; i++) if (a.bones[i] !== b.bones[i]) return false;
+  const ea = a.boneInverses, eb = b.boneInverses;
+  if (ea.length !== eb.length) return false;
+  for (let i = 0; i < ea.length; i++) {
+    const x = ea[i].elements, y = eb[i].elements;
+    for (let k = 0; k < 16; k++) if (Math.abs(x[k] - y[k]) > 1e-6) return false;
+  }
+  return true;
+}
+function shareSkeletons(scene) {
+  const leaders = [];
+  scene.traverse((o) => {
+    if (!o.isSkinnedMesh || !o.skeleton) return;
+    for (const l of leaders) {
+      if (l.skeleton === o.skeleton) return;
+      if (sameRig(l.skeleton, o.skeleton)) {
+        const old = o.skeleton;
+        o.bind(l.skeleton, o.bindMatrix);
+        old.dispose();
+        return;
+      }
+    }
+    leaders.push(o);
+  });
+}
+
+// file -> Promise<{gltf, box, size, ok}> for the shared (cloned) path
+const gltfCache = new Map();
+
+function loadSharedGltf(file, modelKey) {
+  let p = gltfCache.get(file);
+  if (!p) {
+    p = parseGltfInstance(file).then((g) => prepareGltf(file, modelKey, g, false));
+    p.catch(() => gltfCache.delete(file)); // allow a retry after a failed fetch
+    gltfCache.set(file, p);
+  }
+  return p;
+}
+
+function loadOwnedGltf(file, modelKey) {
+  return parseGltfInstance(file).then((g) => prepareGltf(file, modelKey, g, true));
+}
+
+// Tint variants: one shared material per (source material, tint, strength),
+// so bosses of the same act share instead of each cloning.
+const tintVariants = new Map();
+function tintedMaterial(mat, tint, strength) {
+  if (!mat.color) return mat;
+  const key = `${mat.uuid}|${tint}|${strength}`;
+  let v = tintVariants.get(key);
+  if (!v) {
+    v = mat.clone();
+    v.color.lerp(new THREE.Color(tint), strength);
+    v.userData.shared = true;
+    tintVariants.set(key, v);
+  }
+  return v;
 }
 
 export function bossModelKey(act) {
@@ -260,48 +383,44 @@ export function bossModelKey(act) {
 export async function attachEnemyModel(group, modelKey, opts = {}) {
   const file = MODEL_FILES[modelKey];
   if (!file) return null;
-  let gltf;
+  // opts.shareMaterials: caller (Enemy/Boss) promises it never mutates
+  // materials in place (it clones lazily before hit flash), so every instance
+  // can use the one cached material. Without it (guest mirrors in game.js,
+  // which tweak emissive directly) each mesh gets its own material clone;
+  // geometry and textures are shared either way.
+  const owned = SINGLETON_MODEL_KEYS.has(modelKey);
+  let info;
   try {
-    // every instance is a pristine parse - never a SkeletonUtils.clone (see
-    // parseGltfInstance above for why; the clone path rendered invisible
-    // bodies on some GPUs). Covers the bossAct5 singleton case too.
-    gltf = await parseGltfInstance(file);
+    info = owned ? await loadOwnedGltf(file, modelKey) : await loadSharedGltf(file, modelKey);
   } catch (err) {
     console.warn(`Enemy model failed to load (${file}); box fallback stays.`, err);
     return null;
   }
-  if (!gltf) return null;
+  if (!info) return null;
+  const gltf = info.gltf;
   // The group may have been disposed (enemy died / floor unloaded) while the
   // fetch was in flight; userData.dead is set by the caller in that case.
   if (group.userData.detached) return null;
 
-  const scene = gltf.scene;
-  // Degenerate-scene guard: a GLB can resolve yet yield nothing renderable (no
-  // mesh, empty geometry, or a zero-size bounding box, e.g. a bad export or a
-  // clone that dropped its skinned geometry). If we cleared the box placeholder
-  // for a scene like that, the enemy would be permanently invisible. Detect it
-  // BEFORE touching the box children and bail (return null) so the caller keeps
-  // the visible box fallback + its procedural gait, exactly as for a load error.
-  let hasRenderableMesh = false;
-  scene.traverse((o) => {
-    if (!hasRenderableMesh && o.isMesh && o.geometry?.getAttribute?.('position')?.count > 0) hasRenderableMesh = true;
-  });
-  const box = new THREE.Box3().setFromObject(scene);
-  const boxSize = new THREE.Vector3();
-  box.getSize(boxSize);
-  if (!hasRenderableMesh || boxSize.length() < 1e-4 || !Number.isFinite(boxSize.length())) {
+  // Degenerate-scene guard (checked once per file in prepareGltf): a GLB can
+  // resolve yet yield nothing renderable; bail so the caller keeps the box.
+  if (!info.ok) {
     console.warn(`Enemy model produced no renderable geometry (${file}); box fallback stays.`);
     return null;
   }
+  const scene = owned ? gltf.scene : skeletonClone(gltf.scene);
+  if (!owned) shareSkeletons(scene);
+  const box = info.box;
   const rawHeight = box.max.y - box.min.y || 1;
   const targetHeight = TARGET_HEIGHT[modelKey] || 1.4;
   const scale = targetHeight / rawHeight;
   scene.scale.setScalar(scale);
-  // re-center on X/Z (rig origins vary) and drop feet to y=0 within the group
-  const box2 = new THREE.Box3().setFromObject(scene);
-  scene.position.x -= (box2.min.x + box2.max.x) / 2;
-  scene.position.z -= (box2.min.z + box2.max.z) / 2;
-  scene.position.y -= box2.min.y;
+  // re-center on X/Z (rig origins vary) and drop feet to y=0 within the group.
+  // Computed analytically from the cached raw bounds (uniform scale about the
+  // origin), identical to re-measuring but with no per-enemy skinned Box3 pass.
+  scene.position.x -= ((box.min.x + box.max.x) / 2) * scale;
+  scene.position.z -= ((box.min.z + box.max.z) / 2) * scale;
+  scene.position.y -= box.min.y * scale;
   if (opts.yaw) scene.rotation.y = opts.yaw;
   // Real XZ footprint (half-extent of the post-scale bounding box, at the
   // group's base scale of 1; Enemy.update multiplies this by the same
@@ -309,7 +428,7 @@ export async function attachEnemyModel(group, modelKey, opts = {}) {
   // separation/stand-off logic in enemies.js can keep modeled creatures from
   // visually overlapping each other or the player, independent of the
   // smaller gameplay hit-circle (ENEMY_TYPES radius) used for hitboxes.
-  const footprintRadius = Math.max(box2.max.x - box2.min.x, box2.max.z - box2.min.z) / 2;
+  const footprintRadius = Math.max(box.max.x - box.min.x, box.max.z - box.min.z) * scale / 2;
 
   // Every rig in this pack (KayKit skeletons + Quaternius creatures) ships a
   // bone literally named "head"/"Head" (verified against every GLB used
@@ -331,25 +450,28 @@ export async function attachEnemyModel(group, modelKey, opts = {}) {
     if (o.isMesh) {
       o.castShadow = false;
       o.receiveShadow = false;
-      o.frustumCulled = false;
-      if (o.material) {
-        o.material = o.material.clone();
-        // share texture instances across parses of the same file (see
-        // dedupeMaterialTextures above) BEFORE any per-family map swap
-        dedupeMaterialTextures(file, o.material);
-        // skeleton-family rigs: swap the shared bone atlas for the whitened
-        // one (see whitenedBoneTexture above) so bone reads white, not the
-        // warm cream that torchlight pushes to yellow. Keyed to the material
-        // actually named "skeleton" so the "Glow" eye material is untouched.
-        if (SKELETON_BONE_KEYS.has(modelKey) && o.material.map && /skeleton/i.test(o.material.name || '')) {
-          const white = whitenedBoneTexture(file, o.material.map);
-          if (white) {
-            o.material.map = white;
-            o.material.needsUpdate = true;
-          }
+      if (o.isSkinnedMesh) {
+        // Fixed generous sphere (set in prepareGltf, mesh-local) instead of
+        // frustumCulled=false: off-screen enemies stop drawing, nothing pops.
+        const cs = o.userData.cullSphere;
+        if (cs) {
+          o.boundingSphere = new THREE.Sphere(new THREE.Vector3(cs[0], cs[1], cs[2]), cs[3]);
+          o.frustumCulled = true;
+        } else {
+          o.frustumCulled = false;
         }
-        if (opts.tint != null && o.material.color) {
-          o.material.color.lerp(new THREE.Color(opts.tint), opts.tintStrength ?? 0.35);
+      }
+      if (o.material) {
+        const hasTint = opts.tint != null && o.material.color;
+        if (owned) {
+          // fresh private parse: mutate in place
+          if (hasTint) o.material.color.lerp(new THREE.Color(opts.tint), opts.tintStrength ?? 0.35);
+        } else if (opts.shareMaterials) {
+          if (hasTint) o.material = tintedMaterial(o.material, opts.tint, opts.tintStrength ?? 0.35);
+        } else {
+          o.material = o.material.clone(); // per-instance (guest mirrors mutate emissive)
+          o.material.userData.shared = false;
+          if (hasTint) o.material.color.lerp(new THREE.Color(opts.tint), opts.tintStrength ?? 0.35);
         }
       }
     }
@@ -515,8 +637,8 @@ export async function attachEnemyModel(group, modelKey, opts = {}) {
       const bone = this.headBone;
       if (!bone || !this.allowLookAt) return;
       bone.updateWorldMatrix(true, false);
-      const headWorldPos = new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld);
-      const toTarget = new THREE.Vector3(worldX - headWorldPos.x, 0, worldZ - headWorldPos.z);
+      const headWorldPos = _lkHead.setFromMatrixPosition(bone.matrixWorld);
+      const toTarget = _lkTo.set(worldX - headWorldPos.x, 0, worldZ - headWorldPos.z);
       if (toTarget.lengthSq() < 0.0001) return;
       toTarget.normalize();
       // Build the desired world-facing quaternion, then convert it into the
@@ -524,8 +646,8 @@ export async function attachEnemyModel(group, modelKey, opts = {}) {
       // same way the baked animation clip already drives this bone.
       const parent = bone.parent;
       parent.updateWorldMatrix(true, false);
-      const parentQuatInv = new THREE.Quaternion().setFromRotationMatrix(parent.matrixWorld).invert();
-      const worldLook = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), toTarget);
+      const parentQuatInv = _lkInv.setFromRotationMatrix(parent.matrixWorld).invert();
+      const worldLook = _lkWorld.setFromUnitVectors(_Z_AXIS, toTarget);
       const localLook = parentQuatInv.multiply(worldLook);
       // Clamp: blend only part-way from the animated pose toward the look
       // target, and only if the raw angular distance is within maxAngle, so

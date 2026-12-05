@@ -151,24 +151,61 @@ const MINIBOSS_NAMES = {
 // WoW-style: a small, thin billboarded bar floating just above each enemy's
 // head. Hidden at full HP; appears on first damage; red fill drains
 // left-to-right over a dark backing, with a gold border for elites,
-// minibosses and act bosses. One tiny canvas per enemy, redrawn ONLY when the
-// HP fraction actually changes (the sprite itself costs nothing per frame).
+// minibosses and act bosses. Built from four sprites (frame, backing, fill,
+// fill highlight) that use SHARED SpriteMaterials (flat colours, no canvas or
+// texture per enemy); the fill length is just sprite.scale.x on a
+// left-anchored sprite, so an HP change costs two scale writes.
 const HPBAR_W = 64;
 const HPBAR_H = 8;
-function drawHpBar(bar) {
-  const ctx = bar.ctx;
-  ctx.fillStyle = bar.gilded ? '#e8b23a' : '#0c0a08';
-  ctx.fillRect(0, 0, HPBAR_W, HPBAR_H);
-  ctx.fillStyle = '#221012';
-  ctx.fillRect(1, 1, HPBAR_W - 2, HPBAR_H - 2);
-  const w = Math.round((HPBAR_W - 2) * Math.max(0, Math.min(1, bar.frac)));
-  if (w > 0) {
-    ctx.fillStyle = '#c62a1e';
-    ctx.fillRect(1, 1, w, HPBAR_H - 2);
-    ctx.fillStyle = '#e8604a'; // thin top highlight so the fill reads as a bar, not a smear
-    ctx.fillRect(1, 1, w, 2);
-  }
-  bar.texture.needsUpdate = true;
+const HPBAR_ASPECT = HPBAR_H / HPBAR_W;
+const HPBAR_INNER_W = (HPBAR_W - 2) / HPBAR_W; // in units of the full bar width
+const HPBAR_INNER_H = (HPBAR_H - 2) / HPBAR_H; // in units of the full bar height
+const HPBAR_HI_H = 2 / HPBAR_H;                // top highlight rows
+// The old canvas texture was sampled raw (NoColorSpace) and then sRGB-encoded,
+// so its hex values read slightly lighter than a colour-managed material would.
+// Setting the colour as raw linear values reproduces that exact look.
+function hpBarMat(hex) {
+  const m = new THREE.SpriteMaterial({ transparent: true, depthTest: false });
+  m.color.setRGB(((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255, THREE.LinearSRGBColorSpace);
+  m.userData.shared = true;
+  return m;
+}
+let _hpBarMats = null;
+function hpBarMats() {
+  return _hpBarMats || (_hpBarMats = {
+    frame: hpBarMat(0x0c0a08),
+    frameGold: hpBarMat(0xe8b23a),
+    back: hpBarMat(0x221012),
+    fill: hpBarMat(0xc62a1e),
+    hi: hpBarMat(0xe8604a),
+  });
+}
+function buildHpBar(gilded) {
+  const mats = hpBarMats();
+  const group = new THREE.Group();
+  group.name = 'HpBar'; // kept by attachEnemyModel across the box -> model swap
+  const mk = (mat, order, cx, cy) => {
+    const sp = new THREE.Sprite(mat);
+    sp.center.set(cx, cy);
+    sp.renderOrder = order; // always on top of world geometry, in layer order
+    group.add(sp);
+    return sp;
+  };
+  const frame = mk(gilded ? mats.frameGold : mats.frame, 999, 0.5, 0.5);
+  const back = mk(mats.back, 1000, 0.5, 0.5);
+  back.scale.set(HPBAR_INNER_W, HPBAR_INNER_H, 1);
+  const x0 = -HPBAR_INNER_W / 2;
+  const fill = mk(mats.fill, 1001, 0, 0.5);
+  fill.position.set(x0, 0, 0);
+  const hi = mk(mats.hi, 1002, 0, 1);
+  hi.position.set(x0, HPBAR_INNER_H / 2, 0);
+  return { group, frame, back, fill, hi };
+}
+function setHpBarFrac(bar, frac) {
+  const w = HPBAR_INNER_W * frac;
+  bar.fill.scale.set(w, HPBAR_INNER_H, 1);
+  bar.hi.scale.set(w, HPBAR_HI_H, 1);
+  bar.fill.visible = bar.hi.visible = w > 0;
 }
 
 // Ghost ambient moans: very seldom, and never in a chorus. A module-level
@@ -177,6 +214,12 @@ function drawHpBar(bar) {
 const GHOST_MOAN_RANGE = 14;      // player must be within this many units to hear it
 const GHOST_MOAN_GLOBAL_GAP = 12000; // ms; min gap between any two ghost moans
 let _lastGhostMoanAt = -Infinity;
+
+const _okPt = { x: 0, z: 0 };
+const _GOLD = new THREE.Color(0xffd24a);
+const _statusExpired = (s) => s.t <= 0;
+const _statusLive = (s) => s.t > 0;
+const STUCK_ANGLES = [0.7, -0.7, 1.4, -1.4, 2.3, -2.3];
 
 export class Enemy {
   constructor(typeId, floor, opts = {}) {
@@ -240,13 +283,17 @@ export class Enemy {
       // in place once resolved. Re-applies elite gilding afterward since the
       // gilding below runs immediately against the (soon-to-be-replaced) box
       // placeholder and attachEnemyModel discards those cloned materials.
-      attachEnemyModel(this.mesh, modelKey).then((anim) => {
+      attachEnemyModel(this.mesh, modelKey, { shareMaterials: true }).then((anim) => {
         if (!anim) return;
         this._modelReady = true;
+        this._ownsMats = false; // the swap mounted the shared cached materials
+        this._flashInit = false;
+        this._refreshVisualRadius();
         if (this.elite) this._applyEliteGilding();
       });
     }
     if (this.elite) this._applyEliteGilding();
+    this._refreshVisualRadius();
   }
 
   // The floor's one guaranteed elite is GILDED so it's unmistakable: every
@@ -254,10 +301,11 @@ export class Enemy {
   // once immediately (box placeholder) and again after the modeled GLB swaps
   // in (see the constructor above), since the swap clones fresh materials.
   _applyEliteGilding() {
-    const gold = new THREE.Color(0xffd24a);
+    const gold = _GOLD;
     this.mesh.traverse((o) => {
       if (o.isMesh && o.material && o.material.color) {
         o.material = o.material.clone();
+        o.material.userData.shared = false; // per-enemy copy (clone() copies userData)
         o.material.color.lerp(gold, 0.55);
         if ('emissive' in o.material) {
           o.material.emissive = new THREE.Color(0xffa51e);
@@ -265,6 +313,7 @@ export class Enemy {
         }
       }
     });
+    this._ownsMats = true; // every mesh material above is now this enemy's own
     const crown = this.mesh.children.find((c) => c.name === 'MinibossCrown' || c.geometry?.type === 'TorusGeometry');
     if (crown) crown.material = new THREE.MeshBasicMaterial({ color: 0xffe680 });
   }
@@ -314,6 +363,38 @@ export class Enemy {
     return s;
   }
 
+  _okAt(game, x, z) {
+    if (!game.isWalkable(x, z, this.radius)) return false;
+    _okPt.x = x; _okPt.z = z;
+    return !game.inSafeZone(_okPt, this.radius);
+  }
+
+  // Hit flash. Modeled enemies share one cached material per model, so the
+  // first flash clones this enemy's materials (once) before touching emissive;
+  // box placeholders and gilded elites already own theirs. Only runs the
+  // traversal when the flash state actually flips.
+  _applyFlash() {
+    const on = this.hitFlash > 0;
+    if (this._flashInit && on === this._flashOn) return;
+    this._flashOn = on;
+    // first call after (re)mount: normalise emissive to 0 exactly as the old
+    // every-frame loop did (shared materials get the same idempotent value)
+    this._flashInit = true;
+    if (on && this.mesh.userData.modeled && !this._ownsMats) {
+      this.mesh.traverse((o) => {
+        if (o.isMesh && o.material && !Array.isArray(o.material)) {
+          o.material = o.material.clone();
+          o.material.userData.shared = false;
+        }
+      });
+      this._ownsMats = true;
+    }
+    const v = on ? 0.6 : 0;
+    this.mesh.traverse((o) => {
+      if (o.isMesh && o.material?.emissive !== undefined) o.material.emissive.setScalar(v);
+    });
+  }
+
   // Overhead health bar: lazily built on the first frame this enemy is seen
   // below full HP, then only re-drawn when the HP fraction changes. Rides the
   // enemy's own mesh group as a child sprite (billboarding is free with
@@ -321,31 +402,17 @@ export class Enemy {
   // plumbing anywhere. Called every frame from update() below.
   _updateHpBar() {
     if (this.hp >= this.maxHp || this.hp <= 0) {
-      if (this._hpBar) this._hpBar.sprite.visible = false;
+      if (this._hpBar) this._hpBar.group.visible = false;
       return;
     }
     let bar = this._hpBar;
     if (!bar) {
-      const canvas = document.createElement('canvas');
-      canvas.width = HPBAR_W;
-      canvas.height = HPBAR_H;
-      const texture = new THREE.CanvasTexture(canvas);
-      texture.generateMipmaps = false;
-      texture.minFilter = THREE.LinearFilter;
-      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: false }));
-      // Named so attachEnemyModel keeps it (like the miniboss crown) when the
-      // box placeholder's children are swapped for the modeled creature.
-      sprite.name = 'HpBar';
-      sprite.renderOrder = 999; // draw over world geometry, same spirit as the crown glow
-      bar = this._hpBar = {
-        canvas, texture, sprite,
-        ctx: canvas.getContext('2d'),
-        gilded: this.elite || this.miniboss || !!this.isBoss,
-        frac: -1,
-        seated: false,
-        modeled: false,
-      };
-      this.mesh.add(sprite);
+      bar = this._hpBar = buildHpBar(this.elite || this.miniboss || !!this.isBoss);
+      bar.sprite = bar.group;
+      bar.frac = -1;
+      bar.seated = false;
+      bar.modeled = false;
+      this.mesh.add(bar.group);
     }
     // Seat the bar just above the measured head top, in the group's local
     // units (update() drives the group scale, which the sprite inherits).
@@ -365,9 +432,9 @@ export class Enemy {
       } else {
         // box rig: measure once, with the bar sprite detached so it can't
         // inflate its own measurement (Box3 includes invisible children)
-        this.mesh.remove(bar.sprite);
+        this.mesh.remove(bar.group);
         const box = new THREE.Box3().setFromObject(this.mesh);
-        this.mesh.add(bar.sprite);
+        this.mesh.add(bar.group);
         localTop = (box.max.y - this.mesh.position.y) / (this.mesh.scale.x || 1);
       }
       // width ~ the creature's shoulder width, thin, floating a bit above the
@@ -376,18 +443,18 @@ export class Enemy {
       // measured footprint includes bind-pose wingspans (demon) and splayed
       // legs, which made those bars enormous instead of shoulder-width.
       const w = Math.max(0.55, Math.min(1.35, this.radius * 2.2)) / scl;
-      bar.sprite.scale.set(w, w * (HPBAR_H / HPBAR_W), 1);
-      bar.sprite.position.set(0, localTop + 0.34 / scl, 0);
+      bar.group.scale.set(w, w * HPBAR_ASPECT, 1);
+      bar.group.position.set(0, localTop + 0.34 / scl, 0);
     }
     const frac = this.hp / this.maxHp;
     if (Math.abs(frac - bar.frac) > 0.002) {
       bar.frac = frac;
-      drawHpBar(bar);
+      setHpBarFrac(bar, frac);
     }
-    bar.sprite.visible = true;
+    bar.group.visible = true;
   }
 
-  // Visual footprint radius for anti-clipping (separation from other enemies
+  // Visual footprint radius (this.visualRadius) for anti-clipping (separation from other enemies
   // and stand-off from the player), as opposed to this.radius which is the
   // smaller GAMEPLAY hit-circle (untouched, still drives damageEnemy/attack
   // range/collision-with-walls exactly as before). Once a modeled GLB has
@@ -397,11 +464,13 @@ export class Enemy {
   // creatures (or a creature and the hero) never visibly interpenetrate even
   // though their much smaller hit-circles would allow it. Falls back to
   // this.radius while the model is still loading (box placeholder).
-  get visualRadius() {
-    const fp = this.mesh.userData?.footprintRadius;
-    if (!fp) return this.radius;
+  // Cached as a plain field (read per pair in the separation loop); refreshed
+  // when its inputs change: constructor, model swap-in, Boss radius override.
+  _refreshVisualRadius() {
+    const fp = this.mesh?.userData?.footprintRadius;
+    if (!fp) { this.visualRadius = this.radius; return; }
     const meshScale = this.miniboss ? 1.5 : this.elite ? 1.3 : 1;
-    return Math.max(this.radius, fp * meshScale);
+    this.visualRadius = Math.max(this.radius, fp * meshScale);
   }
 
   // Effective melee reach. The tuned attack range (ENEMY_TYPES) assumed the
@@ -543,7 +612,7 @@ export class Enemy {
         }
       }
     }
-    this.statuses = this.statuses.filter((s) => s.t > 0);
+    if (this.statuses.some(_statusExpired)) this.statuses = this.statuses.filter(_statusLive);
 
     // knockback velocity decays
     if (this.knockback) {
@@ -655,20 +724,19 @@ export class Enemy {
         // while queued behind a packmate in a doorway (separation loop below)
         // creep instead of shoving, so the line files through without jitter
         const step = spd * dt * (this._queueT > 0 ? 0.25 : 1);
-        const okAt = (x, z) => game.isWalkable(x, z, this.radius) && !game.inSafeZone({ x, z }, this.radius);
         // walls block movement; the portal safe zone also repels enemies
         let moved = false;
-        if (okAt(this.pos.x + dirX * step, this.pos.z)) { this.pos.x += dirX * step; moved = true; }
-        if (okAt(this.pos.x, this.pos.z + dirZ * step)) { this.pos.z += dirZ * step; moved = true; }
+        if (this._okAt(game, this.pos.x + dirX * step, this.pos.z)) { this.pos.x += dirX * step; moved = true; }
+        if (this._okAt(game, this.pos.x, this.pos.z + dirZ * step)) { this.pos.z += dirZ * step; moved = true; }
         // Corner-stuck failsafe: if both axes are blocked, try slipping around by
         // rotating the heading, so a chaser flows around a wall instead of
         // trickling single-file through the one gap it found.
         if (!moved) {
-          for (const a of [0.7, -0.7, 1.4, -1.4, 2.3, -2.3]) {
+          for (const a of STUCK_ANGLES) {
             const c = Math.cos(a), s = Math.sin(a);
             const ax = dirX * c - dirZ * s, az = dirX * s + dirZ * c;
             const tx = this.pos.x + ax * step, tz = this.pos.z + az * step;
-            if (okAt(tx, tz)) { this.pos.x = tx; this.pos.z = tz; break; }
+            if (this._okAt(game, tx, tz)) { this.pos.x = tx; this.pos.z = tz; break; }
           }
         }
         break;
@@ -710,12 +778,18 @@ export class Enemy {
     // Side-by-side crowding keeps the old full sideways resolve.
     const myVisR = this.visualRadius;
     const distMeToTarget = Math.hypot(tPos.x - this.pos.x, tPos.z - this.pos.z);
-    for (const other of game.enemies) {
+    const enemies = game.enemies;
+    for (let i = 0, n = enemies.length; i < n; i++) {
+      const other = enemies[i];
       if (other === this || other.dead) continue;
       const dx = this.pos.x - other.pos.x;
       const dz = this.pos.z - other.pos.z;
-      const d = Math.hypot(dx, dz);
       const minD = myVisR + (other.visualRadius ?? other.radius);
+      // cheap rejects before any sqrt: axis distance, then squared distance
+      if (dx >= minD || dx <= -minD || dz >= minD || dz <= -minD) continue;
+      const d2 = dx * dx + dz * dz;
+      if (d2 >= minD * minD || d2 <= 0.000001) continue;
+      const d = Math.sqrt(d2);
       if (d > 0.001 && d < minD) {
         const otherToTarget = Math.hypot(tPos.x - other.pos.x, tPos.z - other.pos.z);
         // "ahead of me": nearer my target AND roughly in my direction to it
@@ -819,11 +893,7 @@ export class Enemy {
       this.mesh.scale.setScalar(scaleBase);
     }
     // hit flash
-    this.mesh.traverse((o) => {
-      if (o.isMesh && o.material?.emissive !== undefined) {
-        o.material.emissive.setScalar(this.hitFlash > 0 ? 0.6 : 0);
-      }
-    });
+    this._applyFlash();
     // overhead health bar (appears once damaged; redrawn only on HP change)
     this._updateHpBar();
   }
@@ -893,6 +963,7 @@ export class Boss extends Enemy {
     this.damage = 18 + act * 7;
     this.speed = act === 5 ? DUNGEON_LORD_SPEED : 2.5 + act * 0.12;
     this.radius = act === 5 ? 1.4 : 1.0;
+    this._refreshVisualRadius();
     this.xp = 220 + act * 160;
     this.goldRange = [60 + act * 25, 120 + act * 40];
     this.phase = 1;
@@ -905,8 +976,14 @@ export class Boss extends Enemy {
     // armored skeleton, a spider queen, a fire demon, a stone colossus, and
     // finally a dragon for the Dungeon Lord. Swaps into this.mesh in place,
     // same lazy-load-then-attach pattern as every other enemy type.
-    attachEnemyModel(this.mesh, bossModelKey(act), { tint: def.glow, tintStrength: 0.12 })
-      .then((anim) => { if (anim) this._modelReady = true; });
+    attachEnemyModel(this.mesh, bossModelKey(act), { tint: def.glow, tintStrength: 0.12, shareMaterials: true })
+      .then((anim) => {
+        if (!anim) return;
+        this._modelReady = true;
+        this._ownsMats = false;
+        this._flashInit = false;
+        this._refreshVisualRadius();
+      });
   }
 
   update(dt, game) {
