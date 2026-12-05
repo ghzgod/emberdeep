@@ -297,25 +297,43 @@ function loadWorldTemplate(key) {
 // draw call per material no matter how large N is. `transforms` entries are
 // { x, z, s, ry, y? }: world position, uniform scale (world height, thanks to
 // the unit-height normalization above), yaw, optional base height.
+// Spatial chunking for big instanced sets (1033): one InstancedMesh per piece
+// per grid cell, so each chunk has its own bounding sphere and frustum culling
+// can drop the cells behind or beside the camera. A single mesh spanning the
+// whole map had to stay unculled and drew every instance every frame.
+const INSTANCE_CELL = 24;
+function chunkByCell(list) {
+  if (list.length < 48) return [list];
+  const cells = new Map();
+  for (const t of list) {
+    const k = Math.floor(t.x / INSTANCE_CELL) + ',' + Math.floor(t.z / INSTANCE_CELL);
+    let c = cells.get(k);
+    if (!c) cells.set(k, c = []);
+    c.push(t);
+  }
+  return [...cells.values()];
+}
+
 function buildModelInstances(tpl, transforms) {
   const group = new THREE.Group();
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), sv = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
   for (const piece of tpl.pieces) {
-    const im = new THREE.InstancedMesh(piece.geometry, piece.material, transforms.length);
-    transforms.forEach((t, i) => {
-      q.setFromAxisAngle(up, t.ry || 0);
-      sv.setScalar(t.s || 1);
-      p.set(t.x, t.y || 0, t.z);
-      m.compose(p, q, sv);
-      im.setMatrixAt(i, m);
-    });
-    im.instanceMatrix.needsUpdate = true;
-    // The shared geometry's bounds cover one unit-height model, not the whole
-    // spread of instances, so default frustum culling would wrongly hide the
-    // set whenever the origin instance leaves the view.
-    im.frustumCulled = false;
-    group.add(im);
+    for (const chunk of chunkByCell(transforms)) {
+      const im = new THREE.InstancedMesh(piece.geometry, piece.material, chunk.length);
+      chunk.forEach((t, i) => {
+        q.setFromAxisAngle(up, t.ry || 0);
+        sv.setScalar(t.s || 1);
+        p.set(t.x, t.y || 0, t.z);
+        m.compose(p, q, sv);
+        im.setMatrixAt(i, m);
+      });
+      im.instanceMatrix.needsUpdate = true;
+      // bounds now cover this chunk's instances, so default culling is correct
+      // (a single-chunk set is small enough that the sphere is still tight)
+      im.computeBoundingSphere();
+      group.add(im);
+    }
   }
   return group;
 }
@@ -485,17 +503,19 @@ function buildArchInstances(tpl, placements) {
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), sv = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
   for (const piece of tpl.pieces) {
-    const im = new THREE.InstancedMesh(piece.geometry, piece.material, placements.length);
-    placements.forEach((pl, i) => {
-      q.setFromAxisAngle(up, pl.ry || 0);
-      sv.set(pl.sx ?? 1, pl.sy ?? 1, pl.sz ?? 1);
-      p.set(pl.x, pl.y || 0, pl.z);
-      m.compose(p, q, sv);
-      im.setMatrixAt(i, m);
-    });
-    im.instanceMatrix.needsUpdate = true;
-    im.frustumCulled = false;
-    group.add(im);
+    for (const chunk of chunkByCell(placements)) {
+      const im = new THREE.InstancedMesh(piece.geometry, piece.material, chunk.length);
+      chunk.forEach((pl, i) => {
+        q.setFromAxisAngle(up, pl.ry || 0);
+        sv.set(pl.sx ?? 1, pl.sy ?? 1, pl.sz ?? 1);
+        p.set(pl.x, pl.y || 0, pl.z);
+        m.compose(p, q, sv);
+        im.setMatrixAt(i, m);
+      });
+      im.instanceMatrix.needsUpdate = true;
+      im.computeBoundingSphere();
+      group.add(im);
+    }
   }
   return group;
 }
