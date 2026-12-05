@@ -8,6 +8,9 @@ export function xpForLevel(level) {
 }
 
 export const LEVEL_CAP = 100;
+// hero body radius for the enemy soft-push (matches enemies.js PLAYER_BODY_RADIUS)
+const PLAYER_RADIUS = 0.32;
+
 // Gear stat keys recompute() actually understands; anything else on a loaded
 // item is ignored so a hand-edited save can't inject bogus stats.
 const ALLOWED_ITEM_STATS = [
@@ -250,7 +253,8 @@ export class Player {
     for (let i = 1; i <= steps; i++) {
       const x = this.pos.x + dir.x * distance * (i / steps);
       const z = this.pos.z + dir.z * distance * (i / steps);
-      if (game.isWalkable(x, z, 0.35)) { bestX = x; bestZ = z; }
+      // B5: a mover (barkeep etc.) blocks a blink like it blocks a walk
+      if (game.isWalkable(x, z, 0.35) && !game.moverBlocks(x, z, bestX, bestZ)) { bestX = x; bestZ = z; }
       else break;
     }
     this.pos.x = bestX; this.pos.z = bestZ;
@@ -459,8 +463,9 @@ export class Player {
       const step = d.speed * dt;
       const nx = this.pos.x + d.dir.x * step;
       const nz = this.pos.z + d.dir.z * step;
-      if (game.isWalkable(nx, this.pos.z, 0.35)) this.pos.x = nx;
-      if (game.isWalkable(this.pos.x, nz, 0.35)) this.pos.z = nz;
+      // B5: same mover check plain walking uses, so a dash cannot pass a mover
+      if (game.isWalkable(nx, this.pos.z, 0.35) && !game.moverBlocks(nx, this.pos.z, this.pos.x, this.pos.z)) this.pos.x = nx;
+      if (game.isWalkable(this.pos.x, nz, 0.35) && !game.moverBlocks(this.pos.x, nz, this.pos.x, this.pos.z)) this.pos.z = nz;
       if (d.damageMult) {
         // charge: damage enemies we pass through
         for (const e of game.enemies) {
@@ -487,9 +492,9 @@ export class Player {
       this.glideVel.z += (targetZ - this.glideVel.z) * grip;
       const mx = this.glideVel.x * dt;
       const mz = this.glideVel.z * dt;
-      if (mx && game.isWalkable(this.pos.x + mx, this.pos.z, 0.35)) this.pos.x += mx;
+      if (mx && game.isWalkable(this.pos.x + mx, this.pos.z, 0.35) && !game.moverBlocks(this.pos.x + mx, this.pos.z, this.pos.x, this.pos.z)) this.pos.x += mx;
       else if (mx) this.glideVel.x = 0; // scrub speed on a wall instead of grinding
-      if (mz && game.isWalkable(this.pos.x, this.pos.z + mz, 0.35)) this.pos.z += mz;
+      if (mz && game.isWalkable(this.pos.x, this.pos.z + mz, 0.35) && !game.moverBlocks(this.pos.x, this.pos.z + mz, this.pos.x, this.pos.z)) this.pos.z += mz;
       else if (mz) this.glideVel.z = 0;
     } else {
       // normal movement
@@ -509,6 +514,32 @@ export class Player {
         }
       } else {
         this.footstepTimer = 0.1;
+      }
+    }
+
+    // B5: soft circle push out of live enemy bodies so the hero cannot walk
+    // through them. Resolves ~60% of the overlap per frame and only commits if
+    // the pushed spot is walkable (never shoves the hero into a wall). Skipped
+    // during a dash: charges are meant to carry through the bodies they hit.
+    {
+      const list = game.enemies;
+      if (list && !this.dash) {
+        for (let i = 0; i < list.length; i++) {
+          const e = list[i];
+          if (e.dead || !e.pos) continue;
+          const er = e.visualRadius || e.mesh?.userData?.footprintRadius || e.radius || 0.5;
+          const minD = PLAYER_RADIUS + er;
+          const dx = this.pos.x - e.pos.x;
+          const dz = this.pos.z - e.pos.z;
+          const d2 = dx * dx + dz * dz;
+          if (d2 >= minD * minD) continue;
+          let nx, nz;
+          if (d2 < 1e-6) { nx = 1; nz = 0; } else { const inv = 1 / Math.sqrt(d2); nx = dx * inv; nz = dz * inv; }
+          const push = (minD - Math.sqrt(d2)) * 0.6;
+          const px = this.pos.x + nx * push;
+          const pz = this.pos.z + nz * push;
+          if (game.isWalkable(px, pz, 0.35)) { this.pos.x = px; this.pos.z = pz; }
+        }
       }
     }
 
@@ -538,7 +569,10 @@ export class Player {
     this.faceAimTimer = Math.max(0, this.faceAimTimer - dt);
     const movingNow = !!(this.moveDir.x || this.moveDir.z) || !!this.dash;
     let targetRot = this.visualAngle;
-    if (movingNow) targetRot = Math.atan2(this.moveDir.z, this.moveDir.x);
+    // B3: during a dash face the dash's own heading, not the live input (which
+    // is zero or changes mid-dash and would snap the body around)
+    if (this.dash) targetRot = Math.atan2(this.dash.dir.z, this.dash.dir.x);
+    else if (movingNow) targetRot = Math.atan2(this.moveDir.z, this.moveDir.x);
     else if (this.aiming || this.faceAimTimer > 0) targetRot = this.aimAngle;
     // Drag-to-aim override (touch cluster): while the ground aim arrow is out,
     // the hero turns to face the drag direction live, even mid-walk. Set and
@@ -549,12 +583,24 @@ export class Player {
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
     this.visualAngle += diff * Math.min(1, 14 * dt);
+    // B3: when the whirl ends, ease the mesh from its spun angle to the facing
+    // over 0.15s (shortest arc) instead of snapping.
     if (this.whirl) {
       this.mesh.rotation.y += 16 * dt; // sustained whirlwind spin (~2.5 turns/sec)
+      this._whirlEase = 0.15;
     } else if (this.spinTimer > 0) {
       this.mesh.rotation.y += 18 * dt; // legacy short spin
     } else {
-      this.mesh.rotation.y = -this.visualAngle + Math.PI / 2;
+      const goal = -this.visualAngle + Math.PI / 2;
+      if (this._whirlEase > 0) {
+        let dr = goal - this.mesh.rotation.y;
+        dr -= Math.PI * 2 * Math.round(dr / (Math.PI * 2));
+        const k = Math.min(1, dt / this._whirlEase);
+        this.mesh.rotation.y += dr * k;
+        this._whirlEase = Math.max(0, this._whirlEase - dt);
+      } else {
+        this.mesh.rotation.y = goal;
+      }
     }
     // Normalize actual speed (walk vs a dash/sprint) into 0-1 so the gait
     // reads faster when moving faster, instead of one fixed-speed loop.
@@ -563,10 +609,20 @@ export class Player {
     // scene sets this.scriptedSpeed to the walk speed so the player animates
     // through its OWN locomotion pipeline here, instead of a second setLocomotion
     // call after update() that update() just overwrites next frame (889).
-    const curSpeed = this.dash ? this.dash.speed
-      : movingNow ? this.moveSpeed
-        : (this.scriptedSpeed || 0);
-    const speed01 = curSpeed > 0 ? Math.min(1, curSpeed / (this.speed * 1.8)) : 0;
+    // B4: drive the gait from the REAL displacement since last frame (so walking
+    // into a wall plays idle), lightly smoothed. Scripted walks keep their speed.
+    let raw01 = 0;
+    if (this.scriptedSpeed > 0) {
+      raw01 = Math.min(1, this.scriptedSpeed / (this.speed * 1.8));
+    } else if (dt > 0 && this._lastPX !== undefined) {
+      const mdx = this.pos.x - this._lastPX;
+      const mdz = this.pos.z - this._lastPZ;
+      const v = Math.sqrt(mdx * mdx + mdz * mdz) / dt;
+      raw01 = v > this.speed * 6 ? (this._speed01 || 0) : Math.min(1, v / (this.speed * 1.8)); // ignore teleports (blink)
+    }
+    this._lastPX = this.pos.x; this._lastPZ = this.pos.z;
+    this._speed01 = (this._speed01 || 0) + (raw01 - (this._speed01 || 0)) * Math.min(1, 18 * dt);
+    const speed01 = this._speed01 < 0.02 ? 0 : this._speed01;
     if (this.anim) {
       if (this.whirl) {
         // Hold the swing pose so the blade reads as held out horizontally while
