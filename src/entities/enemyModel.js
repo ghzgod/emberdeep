@@ -567,6 +567,7 @@ export async function attachEnemyModel(group, modelKey, opts = {}) {
     stride,
     current: 'idle',
     _attackT: 0,
+    _moving: false, // walk/idle hysteresis state (see setLocomotion)
     _lookQuat: headBone ? new THREE.Quaternion() : null,
     // Crossfades from whatever's currently playing to `want` (idle/walk/run),
     // used by both the stride-matched and hover locomotion paths below.
@@ -583,9 +584,15 @@ export async function attachEnemyModel(group, modelKey, opts = {}) {
     // fraction of its own top speed) so the clip's timescale can be matched
     // against its real natural stride speed instead of drifting relative to
     // whatever that particular type's top speed happens to be.
-    setLocomotion(actualSpeed) {
+    // speed01 is the intended locomotion speed as a fraction of top speed
+    // (push/knockback excluded by the caller). Hysteresis: walk starts above
+    // 0.25 and only drops back to idle below 0.12, so a creature hovering near
+    // a single threshold (queueing, corner sliding) stops flickering walk/idle.
+    setLocomotion(actualSpeed, speed01 = actualSpeed > 0.12 ? 1 : 0) {
       if (this._attackT > 0) return; // let an in-flight attack clip finish
-      const moving = actualSpeed > 0.12;
+      if (!this._moving) { if (speed01 > 0.25) this._moving = true; }
+      else if (speed01 < 0.12) this._moving = false;
+      const moving = this._moving;
       if (!this.stride) {
         // Floating/hover types: exempt from stride matching (they don't
         // touch a stride to the ground), but still get a mild fly-anim rate
@@ -615,7 +622,14 @@ export async function attachEnemyModel(group, modelKey, opts = {}) {
       if (!variants || !variants.length) return;
       const a = variants.length > 1 ? variants[Math.floor(Math.random() * variants.length)] : variants[0];
       for (const other of variants) if (other !== a) other.stop();
-      a.reset().play();
+      // Blend INTO the swing instead of snapping: fade the attack in while the
+      // current locomotion clip fades out. The mixer 'finished' listener below
+      // fades back out to locomotion.
+      const from = this.actions[this.current];
+      a.reset();
+      if (from && from !== a) a.crossFadeFrom(from, 0.1, false);
+      else a.fadeIn(0.1);
+      a.play();
       this._attackT = a.getClip().duration / Math.max(0.1, a.getEffectiveTimeScale());
     },
     playDeath() {
@@ -658,6 +672,17 @@ export async function attachEnemyModel(group, modelKey, opts = {}) {
       bone.quaternion.slerp(localLook, Math.min(1, (maxAngle / Math.max(angle, 0.001)) * 0.35));
     },
   };
+  // One listener per mixer (not per attack): when an attack one-shot ends,
+  // fade the current locomotion clip back in over it instead of popping.
+  mixer.addEventListener('finished', (e) => {
+    if (!attackActions.includes(e.action)) return;
+    anim._attackT = 0;
+    const to = actions[anim.current];
+    if (!to || to === e.action) return;
+    to.reset();
+    to.crossFadeFrom(e.action, 0.15, false);
+    to.play();
+  });
   group.userData.anim = anim;
   return anim;
 }

@@ -3,6 +3,7 @@ import { audio } from '../core/audio.js';
 import { learner } from '../ai/learner.js';
 import { attachEnemyModel, bossModelKey, typeModelKey } from './enemyModel.js';
 import { RARITIES } from './loot.js';
+import { FLOOR, DOOR, BRIDGE } from '../world/dungeon.js';
 
 // Distance-tiered animation throttle (mirrors the reference game's approach):
 // enemies close to the camera update their mixer every frame, mid-range ones
@@ -220,6 +221,86 @@ const _GOLD = new THREE.Color(0xffd24a);
 const _statusExpired = (s) => s.t <= 0;
 const _statusLive = (s) => s.t > 0;
 const STUCK_ANGLES = [0.7, -0.7, 1.4, -1.4, 2.3, -2.3];
+
+// ---- BFS flow field toward the local hero over the dungeon tile grid ----
+// Chasers without line of sight (or pinned against geometry) steer to the
+// neighbouring tile with the lowest walking distance instead of pushing
+// straight at the target through a wall. Rebuilt only when the hero's tile
+// (or the open-door count) changes; buffers are reused across rebuilds.
+// Walkability mirrors game.isWalkable: FLOOR, BRIDGE and OPENED doors.
+const FLOW_TILE = 2; // world units per grid tile (meshbuilder TILE)
+const FLOW_FAR = 32767;
+const _flow = { dungeon: null, cols: 0, rows: 0, dist: null, queue: null, ptx: -1, ptz: -1, doors: -1, ok: false };
+let _fdx = 0, _fdz = 0; // flowDir output (avoids allocating a result)
+function _flowWalk(game, g, tx, tz) {
+  if (tz < 0 || tz >= _flow.rows || tx < 0 || tx >= _flow.cols) return false;
+  const t = g[tz][tx];
+  if (t === FLOOR || t === BRIDGE) return true;
+  return t === DOOR && game.openedDoors.has(tx + ',' + tz);
+}
+function _ensureFlow(game, x, z) {
+  const d = game.dungeon;
+  const g = d?.grid;
+  if (!g || !g.length) { _flow.ok = false; return false; }
+  const ptx = Math.floor(x / FLOW_TILE), ptz = Math.floor(z / FLOW_TILE);
+  const doors = game.openedDoors ? game.openedDoors.size : 0;
+  if (_flow.dungeon === d && _flow.ptx === ptx && _flow.ptz === ptz && _flow.doors === doors) return _flow.ok;
+  const rows = g.length, cols = g[0].length, n = rows * cols;
+  if (!_flow.dist || _flow.dist.length < n) { _flow.dist = new Int16Array(n); _flow.queue = new Int32Array(n); }
+  _flow.dungeon = d; _flow.rows = rows; _flow.cols = cols; _flow.ptx = ptx; _flow.ptz = ptz; _flow.doors = doors;
+  const dist = _flow.dist, q = _flow.queue;
+  dist.fill(FLOW_FAR, 0, n);
+  if (!_flowWalk(game, g, ptx, ptz)) { _flow.ok = false; return false; }
+  let head = 0, tail = 0;
+  dist[ptz * cols + ptx] = 0; q[tail++] = ptz * cols + ptx;
+  while (head < tail) {
+    const cur = q[head++];
+    const cz = (cur / cols) | 0, cx = cur - cz * cols, cd = dist[cur] + 1;
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dz) continue;
+        const nx = cx + dx, nz = cz + dz;
+        if (!_flowWalk(game, g, nx, nz)) continue;
+        // no diagonal cuts past a wall corner
+        if (dx && dz && (!_flowWalk(game, g, cx + dx, cz) || !_flowWalk(game, g, cx, cz + dz))) continue;
+        const ni = nz * cols + nx;
+        if (dist[ni] <= cd) continue;
+        dist[ni] = cd; q[tail++] = ni;
+      }
+    }
+  }
+  _flow.ok = true;
+  return true;
+}
+// (x,z) is the enemy, (targetX,targetZ) the hero the field is rooted at.
+// Writes the world-space direction toward the best neighbouring tile centre
+// into _fdx/_fdz. False when no useful flow exists (unreachable, or already
+// in/next to the hero's tile), so the caller keeps its direct steering.
+function _flowDir(game, x, z, targetX, targetZ) {
+  if (!_ensureFlow(game, targetX, targetZ)) return false;
+  const tx = Math.floor(x / FLOW_TILE), tz = Math.floor(z / FLOW_TILE);
+  const g = _flow.dungeon.grid, cols = _flow.cols, dist = _flow.dist;
+  if (tx < 0 || tz < 0 || tx >= cols || tz >= _flow.rows) return false;
+  const here = dist[tz * cols + tx];
+  if (here === FLOW_FAR || here <= 1) return false;
+  let best = here, bx = 0, bz = 0;
+  for (let dz = -1; dz <= 1; dz++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dz) continue;
+      const nx = tx + dx, nz = tz + dz;
+      if (nx < 0 || nz < 0 || nx >= cols || nz >= _flow.rows) continue;
+      const dd = dist[nz * cols + nx];
+      if (dd >= best) continue;
+      if (dx && dz && (!_flowWalk(game, g, tx + dx, tz) || !_flowWalk(game, g, tx, tz + dz))) continue;
+      best = dd; bx = nx; bz = nz;
+    }
+  }
+  if (best === here) return false;
+  _fdx = (bx + 0.5) * FLOW_TILE - x;
+  _fdz = (bz + 0.5) * FLOW_TILE - z;
+  return true;
+}
+const NO_LOS_GIVE_UP = 8; // seconds without line of sight before a chaser stands down
 
 export class Enemy {
   constructor(typeId, floor, opts = {}) {
@@ -519,7 +600,7 @@ export class Enemy {
   _animateGait(dt, speed01 = 0, animDt = dt, actualSpeed = 0) {
     const anim = this.mesh.userData?.anim;
     if (anim) {
-      anim.setLocomotion(actualSpeed);
+      anim.setLocomotion(actualSpeed, speed01);
       if (animDt > 0) anim.update(animDt);
       return;
     }
@@ -551,9 +632,14 @@ export class Enemy {
     this._queueT = Math.max(0, (this._queueT || 0) - dt); // doorway queue hysteresis (see separation loop)
     // real movement since last frame -> gait drive (0..1 of top speed)
     const pxz = this._lastPos || (this._lastPos = { x: this.pos.x, z: this.pos.z });
-    const moved = Math.hypot(this.pos.x - pxz.x, this.pos.z - pxz.z);
+    // Gait is driven by the enemy's own intended locomotion (set by the chase
+    // step last frame), NOT raw position delta, so separation pushes and
+    // knockback no longer make a standing enemy look like it is walking.
+    const moved = this._intMoved || 0;
+    this._intMoved = 0;
     pxz.x = this.pos.x; pxz.z = this.pos.z;
-    const topSpeed = (this.def?.speed || 2.2) * dt;
+    // this.speed (not def.speed) so elite/boss/scaled enemies animate right
+    const topSpeed = (this.speed || this.def?.speed || 2.2) * dt;
     // Distance-tiered mixer throttle for modeled (GLB) enemies only: near the
     // camera every frame, mid-range every 2nd, far every 6th. Box-gait mobs
     // are cheap procedural rotations and stay full-rate regardless (see the
@@ -653,6 +739,16 @@ export class Enemy {
       }
       case 'chase': {
         if (target.dead) { this.state = 'idle'; break; }
+        // Throttled LOS probe (5Hz) feeds flow-field steering and de-aggro.
+        this._losCd = (this._losCd ?? 0) - dt;
+        if (this._losCd <= 0) { this._losCd = 0.2; this._los = game.hasLineOfSight(this.pos, tPos); }
+        if (this._los === false) {
+          this._noLosT = (this._noLosT || 0) + dt;
+          // lost the target for good: stand down; idle re-aggros on LOS in range
+          if (this._noLosT > NO_LOS_GIVE_UP) { this.state = 'idle'; this._noLosT = 0; this._los = true; break; }
+        } else this._noLosT = 0;
+        this._blockT = Math.max(0, (this._blockT || 0) - dt);
+        this._slideT = Math.max(0, (this._slideT || 0) - dt);
         const inRange = atk.kind === 'ranged'
           ? distToPlayer < atk.range && game.hasLineOfSight(this.pos, tPos)
           : distToPlayer < this.attackReach;
@@ -718,6 +814,11 @@ export class Enemy {
             if (Math.abs(ang) < 0.85) { dirX = dirX * 0.25 + perpX * this._flankSide * 1.2; dirZ = dirZ * 0.25 + perpZ * this._flankSide * 1.2; }
           }
         }
+        // No LOS, or recently pinned: follow the BFS flow field around the
+        // geometry instead of pushing straight at the target through a wall.
+        if (target.local && (this._los === false || this._blockT > 0) && _flowDir(game, this.pos.x, this.pos.z, tPos.x, tPos.z)) {
+          dirX = _fdx; dirZ = _fdz;
+        }
         const len = Math.hypot(dirX, dirZ) || 1;
         dirX /= len; dirZ /= len;
         const spd = this.moveSpeed;
@@ -726,19 +827,36 @@ export class Enemy {
         const step = spd * dt * (this._queueT > 0 ? 0.25 : 1);
         // walls block movement; the portal safe zone also repels enemies
         let moved = false;
+        const sx0 = this.pos.x, sz0 = this.pos.z;
         if (this._okAt(game, this.pos.x + dirX * step, this.pos.z)) { this.pos.x += dirX * step; moved = true; }
         if (this._okAt(game, this.pos.x, this.pos.z + dirZ * step)) { this.pos.z += dirZ * step; moved = true; }
+        if (!moved) this._blockT = 0.6;
         // Corner-stuck failsafe: if both axes are blocked, try slipping around by
         // rotating the heading, so a chaser flows around a wall instead of
         // trickling single-file through the one gap it found.
+        // The chosen slide heading persists for 0.4s so it does not re-pick
+        // (and jitter) every frame.
         if (!moved) {
-          for (const a of STUCK_ANGLES) {
-            const c = Math.cos(a), s = Math.sin(a);
-            const ax = dirX * c - dirZ * s, az = dirX * s + dirZ * c;
-            const tx = this.pos.x + ax * step, tz = this.pos.z + az * step;
-            if (this._okAt(game, tx, tz)) { this.pos.x = tx; this.pos.z = tz; break; }
+          let slid = false;
+          if (this._slideT > 0) {
+            const tx = this.pos.x + this._slideX * step, tz = this.pos.z + this._slideZ * step;
+            if (this._okAt(game, tx, tz)) { this.pos.x = tx; this.pos.z = tz; slid = true; }
+          }
+          if (!slid) {
+            for (let i = 0; i < STUCK_ANGLES.length; i++) {
+              const a = STUCK_ANGLES[i];
+              const c = Math.cos(a), s = Math.sin(a);
+              const ax = dirX * c - dirZ * s, az = dirX * s + dirZ * c;
+              const tx = this.pos.x + ax * step, tz = this.pos.z + az * step;
+              if (this._okAt(game, tx, tz)) {
+                this.pos.x = tx; this.pos.z = tz;
+                this._slideX = ax; this._slideZ = az; this._slideT = 0.4;
+                break;
+              }
+            }
           }
         }
+        this._intMoved = Math.hypot(this.pos.x - sx0, this.pos.z - sz0);
         break;
       }
       case 'windup': {
@@ -801,6 +919,11 @@ export class Enemy {
         const nx = this.pos.x + (dx / d) * push;
         const nz = this.pos.z + (dz / d) * push;
         if (game.isWalkable(nx, nz, this.radius)) { this.pos.x = nx; this.pos.z = nz; }
+        else {
+          // combined push blocked: try each axis alone before giving up
+          if (game.isWalkable(nx, this.pos.z, this.radius)) this.pos.x = nx;
+          else if (game.isWalkable(this.pos.x, nz, this.radius)) this.pos.z = nz;
+        }
       }
     }
 

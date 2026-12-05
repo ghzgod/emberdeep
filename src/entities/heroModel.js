@@ -1641,6 +1641,7 @@ export function buildAnimatedHero(classId, name = '', opts = {}) {
       // only changes the visual. Random jitter keeps repeats varied.
       a.setEffectiveTimeScale(variant ? 1.15 + Math.random() * 0.35 : 1.8);
       a.setEffectiveWeight(1);
+      a.fadeIn(0.06); // short blend in; a hard weight-1 start snapped the pose
       a.play();
       if (variant) {
         // ARM-driven swing (see setLocomotion): the arm crosses the body and
