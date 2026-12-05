@@ -8347,6 +8347,42 @@ export class Game {
       }
       if (bs.seats) {
         const [sMine, sHers] = bs.seats;
+        // Each walker takes two legs: the aisle spot a stride in front of their
+        // stool, then straight in. Bar stools sit inside the counter's collider
+        // margin, so a collision-checked walk straight at the stool parked the
+        // hero half a step short with the walk speed still set (running in
+        // place beside the stool forever), and walking the stool row itself
+        // sent Rosalind through a hero already seated on it.
+        if (!bs.fronts) {
+          bs.fronts = bs.seats.map((st) => {
+            const fx = st.faceX ?? st.x, fz = st.faceZ ?? (st.z - 1);
+            const dx = st.x - fx, dz = st.z - fz, l = Math.hypot(dx, dz) || 1;
+            return { x: st.x + dx / l, z: st.z + dz / l };
+          });
+        }
+        const step = (pos, w, seat, front, speed, rad) => {
+          const tgt = w.leg ? seat : front;
+          const dx = tgt.x - pos.x, dz = tgt.z - pos.z, d = Math.hypot(dx, dz);
+          if (d <= 0.08) {
+            if (w.leg) return { arrived: true };
+            w.leg = 1; w.stuckT = 0;
+            return { moved: false, dx: 0, dz: 0 };
+          }
+          const sd = Math.min(d, speed * dt), ox = pos.x, oz = pos.z;
+          const nx = ox + dx / d * sd, nz = oz + dz / d * sd;
+          // 904: slide around tables and the counter on the axes that stay
+          // walkable. The final step onto the stool, and a walker starting
+          // inside a collider (Rosalind perched at a table), move freely.
+          const free = w.leg === 1 || !this.isWalkable(ox, oz, rad);
+          if (free || this.isWalkable(nx, oz, rad)) pos.x = nx;
+          if (free || this.isWalkable(pos.x, nz, rad)) pos.z = nz;
+          // progress is real displacement: a zero-length step on an axis the
+          // walk doesn't need still passes isWalkable and is not progress
+          const moved = Math.hypot(pos.x - ox, pos.z - oz) > sd * 0.25;
+          w.stuckT = moved ? 0 : w.stuckT + dt;
+          if (w.stuckT > 0.6) { pos.x = tgt.x; pos.z = tgt.z; w.stuckT = 0; } // wedged: finish this leg
+          return { moved, dx, dz };
+        };
         // player walks to their stool, then SITS via the normal seat pin.
         // bs.pWalk is the scripted position and p.pos is OVERWRITTEN with it
         // each frame (full pin, like the couch): if the walk merely stepped
@@ -8354,27 +8390,16 @@ export class Game {
         // bar" the user saw.
         if (!bs.meSeated) {
           if (!bs.pWalk) bs.pWalk = { x: p.pos.x, z: p.pos.z };
-          const pdx = sMine.x - bs.pWalk.x, pdz = sMine.z - bs.pWalk.z, pd = Math.hypot(pdx, pdz) || 1;
-          if (pd > 0.12) {
-            const s = Math.min(pd, 2.6 * dt);
-            // 904: don't cut straight THROUGH the counter/tables - move only on
-            // the axes that stay walkable (slide around obstacles). If fully
-            // blocked for a beat, a stuck timer snaps to the stool so the scripted
-            // buy-a-drink never stalls.
-            const nx = bs.pWalk.x + pdx / pd * s, nz = bs.pWalk.z + pdz / pd * s;
-            let moved = false;
-            if (this.isWalkable(nx, bs.pWalk.z, 0.3)) { bs.pWalk.x = nx; moved = true; }
-            if (this.isWalkable(bs.pWalk.x, nz, 0.3)) { bs.pWalk.z = nz; moved = true; }
-            bs._stuckT = moved ? 0 : (bs._stuckT || 0) + dt;
-            if (bs._stuckT > 1.5) { bs.pWalk.x = sMine.x; bs.pWalk.z = sMine.z; }
-            p.aimAngle = Math.atan2(pdz, pdx); p.faceAimTimer = 0.2;
+          if (!bs.pw) bs.pw = { leg: 0, stuckT: 0 };
+          const r = step(bs.pWalk, bs.pw, sMine, bs.fronts[0], 2.6, 0.3);
+          if (!r.arrived) {
+            if (r.dx || r.dz) { p.aimAngle = Math.atan2(r.dz, r.dx); p.faceAimTimer = 0.2; }
             // A real WALK, not a glide (866/889): player.update runs with no
-            // input (setLocomotion 0), so hand it a scriptedSpeed it animates
-            // from - a post-update setLocomotion here just gets overwritten next
-            // frame. Same footstep loop normal movement uses.
-            p.scriptedSpeed = p.moveSpeed || p.speed || 4;
+            // input, so hand it a scriptedSpeed it animates from, and only
+            // while actually moving (a blocked beat plays idle, not a run).
+            p.scriptedSpeed = r.moved ? (p.moveSpeed || p.speed || 4) : 0;
             bs._stepT = (bs._stepT ?? 0) - dt;
-            if (bs._stepT <= 0) { bs._stepT = 0.34; audio.play('footstep', { volume: 0.4 }); }
+            if (r.moved && bs._stepT <= 0) { bs._stepT = 0.34; audio.play('footstep', { volume: 0.4 }); }
           } else {
             p.scriptedSpeed = 0;
             bs.meSeated = true; bs.pWalk = { x: sMine.x, z: sMine.z };
@@ -8385,20 +8410,25 @@ export class Game {
         }
         // Rosalind walks to hers, then perches on it
         if (!bs.herSeated) {
-          const rdx = sHers.x - pm.mesh.position.x, rdz = sHers.z - pm.mesh.position.z, rd = Math.hypot(rdx, rdz) || 1;
-          if (rd > 0.25) {
-            const s = Math.min(rd, 2.4 * dt);
-            pm.mesh.position.x += rdx / rd * s; pm.mesh.position.z += rdz / rd * s;
-            // Feet ON the floor while she walks (866): if the chat started while
-            // she was still perched on a seat, her group kept the perch height
-            // and she floated to the bar mid-air. Ground her for the walk (the
-            // arrival branch re-perches at stool height); face the direction
-            // she's walking; and give her audible footsteps too.
-            pm.mesh.position.y = 0;
-            pm.mesh.rotation.y = Math.atan2(rdx, rdz);
+          const hp = pm.mesh.position;
+          if (!bs.hw) bs.hw = { leg: 0, stuckT: 0 };
+          const r = step(hp, bs.hw, sHers, bs.fronts[1], 2.4, 0.25);
+          if (!r.arrived) {
+            // Give way to the hero (the two used to walk straight through each
+            // other on crossing paths): step out of a 0.75 circle around them.
+            const ex = hp.x - p.pos.x, ez = hp.z - p.pos.z, ed = Math.hypot(ex, ez) || 1, MIN = 0.75;
+            if (ed < MIN && bs.hw.leg === 0) {
+              const tx = hp.x + ex / ed * (MIN - ed), tz = hp.z + ez / ed * (MIN - ed);
+              if (this.isWalkable(tx, tz, 0.25)) { hp.x = tx; hp.z = tz; }
+            }
+            // Feet ON the floor while she walks (866): ground her for the walk
+            // (the arrival branch re-perches at stool height), face the way she
+            // walks, and give her audible footsteps too.
+            hp.y = 0;
+            if (r.dx || r.dz) pm.mesh.rotation.y = Math.atan2(r.dx, r.dz);
             bs._herStepT = (bs._herStepT ?? 0) - dt;
-            if (bs._herStepT <= 0) { bs._herStepT = 0.36; audio.play('footstep', { volume: 0.25 }); }
-            pm.x = pm.mesh.position.x; pm.z = pm.mesh.position.z;
+            if (r.moved && bs._herStepT <= 0) { bs._herStepT = 0.36; audio.play('footstep', { volume: 0.25 }); }
+            pm.x = hp.x; pm.z = hp.z;
           } else {
             bs.herSeated = true;
             // stool perch height (788) - or feet on the floor when standing (879)
