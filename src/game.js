@@ -31,6 +31,7 @@ import { llm } from './ai/llm.js';
 import { STORIES } from './story.js';
 import { generateTavernInterior, buildTavernInterior, generateTavernUpstairs, buildTavernUpstairsInterior, generateTavernCellar, buildTavernCellarInterior } from './world/tavern.js';
 import { Wanderer } from './entities/wanderer.js';
+import { perfHud } from './core/perfHud.js';
 import { TouchControls } from './core/touch.js';
 
 // Five acts × ten floors; the Dungeon Lord waits on floor 50. Beyond lies the endless abyss.
@@ -286,6 +287,7 @@ export class Game {
     window.addEventListener('resize', () => this.onResize());
     this.applyQuality();
 
+    perfHud.init();
     this.clock = new THREE.Clock();
     this.renderer.setAnimationLoop((t) => this.frame(t));
   }
@@ -5875,6 +5877,7 @@ export class Game {
     // resyncs after long stalls (tab hidden) so we never fast-forward.
     this._lastFrameT = this._lastFrameT === undefined ? now : Math.max(this._lastFrameT + minGap, now - minGap);
     const dt = Math.min(0.05, this.clock.getDelta());
+    perfHud.begin(now);
 
     // Tab backgrounded: browsers keep firing rAF at ~1fps, which would let
     // enemies keep attacking (and could kill/relocate the player) while you're
@@ -5974,6 +5977,7 @@ export class Game {
       this.renderer.render(this.scene, this.camera);
     }
     this.input.endFrame();
+    perfHud.end(this.renderer);
   }
 
   updatePlaying(dt) {
