@@ -414,6 +414,19 @@ export function buildTavernInterior() {
     new THREE.MeshStandardMaterial({ color: 0xd8b04a, metalness: 0.6, roughness: 0.35 }));
   leafHandle.position.set(gapCenterX + gapWidth / 2 - 0.3, 1.1, leafZ - 0.06);
   group.add(leaf, leafHandle);
+  // Everything behind the shut leaf is the same void as past the walls: from
+  // the overhead camera you looked down over the leaf into the lit recess
+  // (jambs, threshold, the town's door tree). One unlit block fills the gap
+  // from just behind the leaf out past the wall's outer face, flush with the
+  // wall caps, so the doorway reads as a closed door in a solid wall.
+  {
+    const z0 = leafZ + 0.06, z1 = H * TILE + 0.6, w = gapWidth + 0.1;
+    const plug = new THREE.Mesh(new THREE.BoxGeometry(w, wallH, z1 - z0),
+      new THREE.MeshBasicMaterial({ color: TAVERN_VOID, fog: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }));
+    plug.position.set(gapCenterX, wallH / 2, (z0 + z1) / 2);
+    plug.name = 'TavernDoorVoid';
+    group.add(plug);
+  }
 
   // ---- amber threshold glow just outside the gap: from inside, the exit
   // was a plain dark opening with nothing lit beyond it — a black hole (user
