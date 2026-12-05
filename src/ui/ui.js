@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { localLLM } from '../ai/localLLM.js';
 import { CLASSES, buildHeroMesh } from '../entities/classes.js';
 import { SKIN_TONES, GENDERS, HAIR_TONES, EYE_COLORS, FACE_SHAPES, HAIR_STYLES, buildAnimatedHero } from '../entities/heroModel.js';
 import { SKILLS } from '../entities/skills.js';
@@ -1705,6 +1706,9 @@ export class UI {
       this.game.saveSettings();
     };
 
+    // Smarter NPCs (item 1040): opt-in on-device chat model (WebGPU, desktop).
+    this.bindLocalLLMToggle();
+
     // change character name (935): text input + confirm, persisted to the save.
     // playerName() reads emberdeep-name-v1 fresh on every call, so dialogue and
     // the multiplayer nameplate pick up the new name immediately - no rebuild.
@@ -2049,6 +2053,46 @@ export class UI {
     el.classList.add('fading'); // CSS drives opacity/visibility to 0 over 0.6s
     clearTimeout(this._subFadeT);
     this._subFadeT = setTimeout(() => { el.classList.add('hidden'); el.classList.remove('fading'); }, 650);
+  }
+
+  // Settings toggle for the on-device chat model (1040). Opt-in only; off means
+  // no worker and no model download. Disabled on touch devices.
+  bindLocalLLMToggle() {
+    const box = $('set-localllm'), note = $('localllm-note'), status = $('localllm-status');
+    if (!box) return;
+    const s = this.game.settings;
+    const noteDefault = note.textContent;
+    const paint = (st, prog) => {
+      if (st === 'downloading') {
+        status.classList.remove('hidden');
+        const pct = Math.round((prog || 0) * 100);
+        status.textContent = pct > 0 ? `Downloading on-device model... ${pct}%` : 'Starting on-device model...';
+      } else if (st === 'error') {
+        status.classList.remove('hidden');
+        status.textContent = 'On-device model failed to load. Using the online service.';
+      } else if (st === 'ready') {
+        status.classList.remove('hidden');
+        status.textContent = `On-device model ready (${localLLM.model || ''}).`;
+      } else {
+        status.classList.add('hidden');
+      }
+    };
+    localLLM.onStatus = paint;
+    paint(localLLM.state, localLLM.progress);
+    if (!localLLM.supported()) {
+      box.checked = false;
+      box.disabled = true;
+      note.textContent = 'Needs a desktop browser';
+      return;
+    }
+    note.textContent = noteDefault;
+    box.checked = s.localLLM === true;
+    box.onchange = () => {
+      s.localLLM = box.checked;
+      this.game.saveSettings();
+      if (box.checked) localLLM.load('1.7B');
+      else localLLM.unload();
+    };
   }
 
   // Kick off (or re-show) the neural voice download with live progress + retry.
