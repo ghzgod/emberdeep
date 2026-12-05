@@ -36,7 +36,7 @@ import { learner } from './ai/learner.js';
 import { roaster } from './ai/roaster.js';
 import { llm } from './ai/llm.js';
 import { STORIES } from './story.js';
-import { generateTavernInterior, buildTavernInterior, generateTavernUpstairs, buildTavernUpstairsInterior, generateTavernCellar, buildTavernCellarInterior } from './world/tavern.js';
+import { generateTavernInterior, buildTavernInterior, generateTavernUpstairs, buildTavernUpstairsInterior, generateTavernCellar, buildTavernCellarInterior, TAVERN_VOID } from './world/tavern.js';
 import { Wanderer } from './entities/wanderer.js';
 import { perfHud } from './core/perfHud.js';
 import { TouchControls, isTouchDevice } from './core/touch.js';
@@ -3623,18 +3623,15 @@ export class Game {
       // cozy from the warm ambient + hearth glow + torch lights up close.
       const da = this._tavernDayAmt ?? 0;
       const lp = (a, b, t) => a + (b - a) * t;
-      const sky = new THREE.Color(
+      // Upstairs and the cellar look out on nothing, so past their walls is the
+      // same void as the bar's soffit, and fog fades the far floor into it.
+      const sky = (this.inUpstairs || this.inCellar) ? new THREE.Color(TAVERN_VOID) : new THREE.Color(
         lp(0x0e / 255, 0x5a / 255, da), lp(0x12 / 255, 0x74 / 255, da), lp(0x24 / 255, 0x9c / 255, da));
       this.scene.background = sky;
       this.scene.fog = new THREE.Fog(sky.clone(), lp(20, 24, da), lp(46, 58, da));
-      // The over-wall soffit (tavern.js 'TavernSoffit') seals the town out of the
-      // zoomed-out view, but it was a FIXED dark-brown lid - so looking up/out a
-      // window hit brown, and zooming out showed a brown ceiling, both while it
-      // was DAYTIME outside (988). Match it to the sky so the whole region above
-      // the walls reads as the same time-of-day sky, and the windows show real
-      // daylight through the top of the opening. Added to the scene before this
-      // runs (loadTavern:765), so the traverse finds it on fresh + resume loads.
-      this.scene.traverse((o) => { if (o.name === 'TavernSoffit') o.material.color.copy(sky); });
+      // The over-wall soffit (tavern.js 'TavernSoffit') stays its own unlit
+      // near-black: tinting it to this sky (988) showed a pale blue band past
+      // the room edge by day, and the player wanted the edge to read as dark.
       this.ambient.color.setHex(0xffb066);
       this.ambient.intensity = 0.82;
       this.playerLight.color.setHex(0xffcf9a);

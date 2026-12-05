@@ -43,6 +43,18 @@ function wrapAngle(a) { return ((a + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (
 // the two walled-in tables senseless). Furniture occupies solid (WALL) tiles so you can't walk
 // through the bar; patrons and the barkeep can be chatted with.
 const W = 16, H = 12;
+// The dark past the walls in every tavern room: soffit and wall-top caps.
+export const TAVERN_VOID = 0x0b0806;
+// Box materials for a wall whose TOP face is a cutaway cap in the void colour
+// instead of a lit slab of plaster/plank/stone along the room's edge. Unlit
+// and unfogged so the cut reads the same at any zoom or time of day.
+// BoxGeometry face order: +x -x +y -y +z -z. The cap is pulled forward in
+// depth: a neighbouring piece's vertical end face meets it exactly at the top
+// edge, and on a depth tie that lit face drew a hairline across the black.
+function cappedWall(mat) {
+  const cap = new THREE.MeshBasicMaterial({ color: TAVERN_VOID, fog: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+  return [mat, mat, cap, mat, mat, mat];
+}
 
 // solid furniture tiles (collision): bar row, two tables, the hearth.
 // Bar row moved y1 -> y2 (Obsidian 720): against the wall row the service
@@ -173,32 +185,43 @@ export function buildTavernInterior() {
   // mesh), so cutting the mesh never lets the hero walk out. `wins` = the along-
   // wall centre coordinates of the windows in this segment (empty = solid wall).
   const WIN_HW = 0.66, WIN_YB = 1.16, WIN_YT = 2.24;
+  // Everything past the walls is one near-black void (see the soffit below),
+  // and each full-height wall piece's top joins it instead of showing a
+  // 2-unit-wide lit plaster slab along the room's edge.
+  const plasterCapped = cappedWall(plasterMat);
   const mkWall = (w, d, x, z, horizontal, wins = null) => {
     if (!wins || !wins.length) {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(w, wallH, d), plasterMat);
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w, wallH, d), plasterCapped);
       m.position.set(x, wallH / 2, z);
       group.add(m);
     } else {
-      // Frame of boxes around each hole: full-height pillars in the gaps between
-      // windows, plus a sill strip below and a header strip above each opening.
+      // One extruded slab with real holes. It used to be a frame of butted
+      // boxes (pillars, sills, headers), whose internal end faces tied in depth
+      // with the outer faces and drew hairlines up the plaster and across the
+      // dark cap at every window edge; a single solid has no internal faces.
       const longLen = horizontal ? w : d, thick = horizontal ? d : w;
-      const longCtr = horizontal ? x : z, start = longCtr - longLen / 2, end = longCtr + longLen / 2;
-      const addSeg = (a, b, yb, yh) => {
-        if (b - a < 0.02 || yh < 0.02) return;
-        const geo = horizontal ? new THREE.BoxGeometry(b - a, yh, thick) : new THREE.BoxGeometry(thick, yh, b - a);
-        const m = new THREE.Mesh(geo, plasterMat);
-        if (horizontal) m.position.set((a + b) / 2, yb + yh / 2, z); else m.position.set(x, yb + yh / 2, (a + b) / 2);
-        m.castShadow = m.receiveShadow = true; group.add(m);
-      };
-      const holes = wins.map((c) => [c - WIN_HW, c + WIN_HW]).sort((p, q) => p[0] - q[0]);
-      let cursor = start;
-      for (const [ha, hb] of holes) {
-        addSeg(cursor, ha, 0, wallH);           // pillar up to the opening
-        addSeg(ha, hb, 0, WIN_YB);              // sill below the opening
-        addSeg(ha, hb, WIN_YT, wallH - WIN_YT); // header above the opening
-        cursor = hb;
+      const start = (horizontal ? x : z) - longLen / 2;
+      const shape = new THREE.Shape([
+        new THREE.Vector2(0, 0), new THREE.Vector2(longLen, 0),
+        new THREE.Vector2(longLen, wallH), new THREE.Vector2(0, wallH)]);
+      for (const c of wins) {
+        const a = c - WIN_HW - start, b = c + WIN_HW - start;
+        shape.holes.push(new THREE.Path([
+          new THREE.Vector2(a, WIN_YB), new THREE.Vector2(a, WIN_YT),
+          new THREE.Vector2(b, WIN_YT), new THREE.Vector2(b, WIN_YB)]));
       }
-      addSeg(cursor, end, 0, wallH);            // final pillar
+      // Shape is drawn along local x (the wall) and y (up), extruded along z
+      // (the wall's thickness). A z-running wall turns that onto the world z axis.
+      const geo = new THREE.ExtrudeGeometry(shape, { depth: thick, bevelEnabled: false });
+      if (horizontal) geo.translate(start, 0, z - thick / 2);
+      else { geo.rotateY(-Math.PI / 2); geo.translate(x + thick / 2, 0, start); }
+      const m = new THREE.Mesh(geo, plasterMat);
+      m.castShadow = m.receiveShadow = true; group.add(m);
+      // the dark cutaway cap over the slab's top
+      const cap = new THREE.Mesh(new THREE.PlaneGeometry(horizontal ? longLen : thick, horizontal ? thick : longLen), plasterCapped[2]);
+      cap.rotation.x = -Math.PI / 2;
+      cap.position.set(x, wallH, z);
+      group.add(cap);
     }
     // wainscot: a thin waist-high board panel on the inner face of the wall
     const wt = boardTex.clone(); wt.needsUpdate = true;
@@ -316,12 +339,13 @@ export function buildTavernInterior() {
   // outside the room footprint) with a flat opaque roof flush at wall height:
   // sightlines that clear the wall-top now hit this dark plane instead of the
   // town, while window sightlines (below WIN_YT=2.24, well under the soffit)
-  // still pass under it to the real outside. Coloured like the tavern's own
-  // background/fog (0x1a1109) and unlit so it just reads as dark void past the
-  // walls - the sealed-box look the player asked to get back.
+  // still pass under it to the real outside. Unlit, unfogged near-black (the
+  // same void as the wall caps above) so it reads as darkness past the walls.
+  // It was briefly tinted to the time-of-day sky (988), which showed a pale
+  // blue band beyond the room edge by day; the player wanted it black.
   {
     const EXT = 70;                       // reach far past anything the camera can see
-    const roofMat = new THREE.MeshBasicMaterial({ color: 0x1a1109, side: THREE.DoubleSide, fog: true });
+    const roofMat = new THREE.MeshBasicMaterial({ color: TAVERN_VOID, side: THREE.DoubleSide, fog: false });
     // 974: the soffit used to be a THIN horizontal cap flush at wall height. A
     // flat plane can't hide a TALL object that pokes up THROUGH it - trees just
     // outside the wall rose above wallH and their crowns showed over/through the
@@ -340,8 +364,10 @@ export function buildTavernInterior() {
     };
     strip(rw + 2 * EXT, EXT, rw / 2, -EXT / 2);            // north of the room
     strip(rw + 2 * EXT, EXT, rw / 2, rh + EXT / 2);        // south of the room
-    strip(EXT, rh, -EXT / 2, rh / 2);                      // west of the room
-    strip(EXT, rh, rw + EXT / 2, rh / 2);                  // east of the room
+    // west/east run 1 unit into the north/south strips: abutting faces left
+    // hairline seams of background showing through the void
+    strip(EXT, rh + 2, -EXT / 2, rh / 2);                  // west of the room
+    strip(EXT, rh + 2, rw + EXT / 2, rh / 2);              // east of the room
   }
 
   // ---- exit door: a real timber frame + a leaf propped open against the
@@ -2028,11 +2054,12 @@ export function buildTavernUpstairsInterior(opts = {}) {
   const noPillar = new Set([`${U_HOLE.x},${U_HOLE.y}`]);
   for (const [bx, by] of upstairsBedTiles()) noPillar.add(`${bx},${by}`);
   const wallGeo = new THREE.BoxGeometry(TILE, wallH, TILE);
+  const wallCapped = cappedWall(wallMat);
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
     if (grid[y][x] !== WALL) continue;
     if (noPillar.has(`${x},${y}`)) continue; // stairwell hole + bed footprints - no pillar (833/842)
     const w = tileToWorld(x, y);
-    const seg = new THREE.Mesh(wallGeo, wallMat);
+    const seg = new THREE.Mesh(wallGeo, wallCapped);
     seg.position.set(w.x, wallH / 2, w.z);
     seg.castShadow = seg.receiveShadow = true;
     group.add(seg);
@@ -2261,10 +2288,11 @@ export function buildTavernCellarInterior() {
   // stone + earth perimeter walls
   const wallH = 2.6;
   const wallGeo = new THREE.BoxGeometry(TILE, wallH, TILE);
+  const wallCapped = cappedWall(wallMat);
   for (let y = 0; y < CH; y++) for (let x = 0; x < CW; x++) {
     if (!(x === 0 || x === CW - 1 || y === 0 || y === CH - 1)) continue;
     const w = tileToWorld(x, y);
-    const seg = new THREE.Mesh(wallGeo, wallMat);
+    const seg = new THREE.Mesh(wallGeo, wallCapped);
     seg.position.set(w.x, wallH / 2, w.z);
     seg.castShadow = seg.receiveShadow = true;
     group.add(seg);
