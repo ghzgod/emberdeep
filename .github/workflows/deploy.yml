@@ -30,7 +30,10 @@ jobs:
           node-version: 20
           cache: npm
 
-      - run: npm ci
+      # onnxruntime-node (pulled in by kokoro-js) tries to fetch a Linux CUDA
+      # binary that no longer exists upstream; the game runs ONNX in the
+      # browser, so the Node CUDA build is never needed.
+      - run: npm ci --onnxruntime-node-install-cuda=skip
       - run: npm run build            # vite build -> dist/
 
       - uses: actions/configure-pages@v5
