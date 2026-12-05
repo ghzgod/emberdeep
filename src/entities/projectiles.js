@@ -12,6 +12,7 @@ import { makeGlowTexture } from '../world/textures.js';
 //   - "arrow": a low-poly shaft + head + fletching group (ranger shots)
 const POOL_SIZE = 80;
 const FLAME_POOL_SIZE = 28;
+const TRAIL_OPTS = { speed: 0.7, life: 0.32, size: 0.07 }; // hoisted: no per-frame object allocation
 
 // Module-level geometry caches - created once, shared by every pool slot and
 // every ProjectileSystem instance. Never allocated per-shot.
@@ -214,7 +215,7 @@ export class ProjectileSystem {
       glow.material.opacity = 0.7 + Math.sin(p.t * 22) * 0.2;
       // coloured sparkle trail
       if (p.trail && Math.random() < 0.8) {
-        game.particles.burst(p.x, p.trailY, p.z, 1, p.trail, { speed: 0.7, life: 0.32, size: 0.07 });
+        game.particles.burst(p.x, p.trailY, p.z, 1, p.trail, TRAIL_OPTS);
       }
 
       let hit = false;
