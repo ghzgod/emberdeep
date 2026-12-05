@@ -805,6 +805,24 @@ body.touch-mode #interact-prompt { bottom: 44px; } /* low + centered, in line wi
   display: inline-block; background: #241a30; border: 1px solid var(--panel-border);
   border-radius: 5px; padding: 1px 8px; margin-left: 8px; font-size: calc(12px * var(--ts, 1)); color: var(--gold);
 }
+/* First-run tutorial coach card (TODO 1021): bottom-centre, above the
+   interact prompt; on touch it clears the hotbar cluster like the prompt notes above. */
+.tut-card { position: absolute; left: 50%; bottom: 100px; transform: translateX(-50%); width: min(380px, calc(100vw - 24px));
+  box-sizing: border-box; padding: 8px 12px; background: var(--panel-grad), var(--panel); border: 1px solid var(--panel-brown);
+  border-radius: 8px; box-shadow: var(--panel-shadows); color: var(--parchment); pointer-events: auto; z-index: 13;
+  animation: tut-in 0.25s ease-out; }
+.tut-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 4px; }
+.tut-count { font-size: calc(11px * var(--ts, 1)); color: var(--gold); text-transform: uppercase; }
+.tut-skip { font-family: inherit; font-size: calc(11px * var(--ts, 1)); color: var(--muted); background: none; border: 1px solid var(--panel-border);
+  border-radius: 4px; padding: 2px 8px; cursor: pointer; }
+.tut-skip:hover, .tut-skip:focus-visible { color: var(--gold); border-color: var(--gold); }
+.tut-body { font-size: calc(14px * var(--ts, 1)); line-height: 1.35; }
+.tut-chip { display: inline-block; background: #241a30; border: 1px solid var(--panel-border); border-radius: 5px; padding: 1px 8px;
+  margin-left: 8px; font-size: calc(12px * var(--ts, 1)); color: var(--gold); white-space: nowrap; }
+body.touch-mode .tut-card { bottom: 250px; } /* clears the HP arc numbers above the cluster */
+@media (max-height: 540px) { body.touch-mode .tut-card { bottom: 200px; } }
+@keyframes tut-in { from { opacity: 0; transform: translate(-50%, 8px); } to { opacity: 1; transform: translate(-50%, 0); } }
+body.reduce-motion .tut-card { animation: none; }
 @keyframes prompt-pulse { 0%, 100% { box-shadow: 0 4px 18px rgba(0,0,0,0.6), 0 0 8px rgba(232,192,90,0.15); } 50% { box-shadow: 0 4px 18px rgba(0,0,0,0.6), 0 0 18px rgba(232,192,90,0.4); } }
 /* 925: centered bedroom choice menu */
 #choice-menu {
@@ -2430,3 +2448,41 @@ body.reduce-motion #title-embers { display: none; }
 }
 .save-row .save-export:hover { border-color: var(--gold); color: var(--gold); }
 .save-row .save-export .ui-ic { width: 18px; height: 18px; }
+
+/* ---------- Bounties, achievements, shared stash (TODO 1020/1022/1023) ---------- */
+.board-heading {
+  grid-column: 1 / -1; font-size: calc(12px * var(--ts, 1)); letter-spacing: 4px; text-transform: uppercase;
+  color: var(--parchment); text-shadow: 1px 1px 2px #000; text-align: left; margin-top: 4px;
+}
+.notice-board-wood .notice-paper.bounty { transform: none; margin-top: 0; display: flex; flex-direction: column; gap: 8px; }
+.notice-paper.bounty p { font-style: normal; margin: 0; }
+.notice-paper.bounty .bounty-reward { font-size: calc(12px * var(--ts, 1)); color: #5a3d12; }
+.notice-paper.bounty .menu-btn { align-self: flex-start; }
+.quest-row > .menu-btn.small { flex: none; }
+#ach-screen, #stash-screen { background: #14101c; }
+#ach-list {
+  display: flex; flex-direction: column; gap: 8px; width: min(90vw, 520px); max-height: 56vh; overflow-y: auto;
+  scrollbar-width: thin; scrollbar-color: var(--gold) #1a1424;
+}
+#ach-list::-webkit-scrollbar { width: 7px; }
+#ach-list::-webkit-scrollbar-thumb { background: #6e5a3a; border-radius: 4px; }
+#ach-list::-webkit-scrollbar-track { background: #1a1424; border-radius: 4px; }
+#ach-list .quest-row.locked .quest-title { color: var(--parchment); }
+#stash-columns { width: min(94vw, 760px); flex: none; }
+#stash-columns .shop-col > div { max-height: 54vh; } /* all 8 base slots in view without scrolling */
+#ach-toast {
+  position: absolute; top: 12%; left: 50%; transform: translateX(-50%);
+  z-index: 18; text-align: center; padding: 12px 26px; pointer-events: none;
+  background: var(--panel); border: 1px solid var(--gold); border-radius: 12px;
+  box-shadow: 0 6px 22px rgba(0,0,0,0.6), 0 0 16px rgba(232,192,90,0.25);
+  animation: toast-pop 3.6s ease-out forwards;
+}
+#ach-toast .qt-head {
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  font-size: calc(17px * var(--ts, 1)); letter-spacing: 3px; color: var(--gold);
+  text-shadow: 0 0 14px rgba(232,192,90,0.5), 0 2px 2px #000;
+}
+#ach-toast .qt-check svg { width: 20px; height: 20px; display: block; color: var(--gold); }
+#ach-toast .toast-sub { font-size: calc(14px * var(--ts, 1)); color: var(--parchment); margin-top: 3px; letter-spacing: 1px; }
+#ach-toast .qt-reward { font-size: calc(12px * var(--ts, 1)); color: var(--gold); margin-top: 2px; }
+#btn-shop-stash { align-self: center; }

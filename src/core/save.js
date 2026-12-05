@@ -1,4 +1,5 @@
-// localStorage persistence: multiple save slots + settings.
+// localStorage persistence: multiple save slots + settings + account data.
+import { ACH_IDS, CLASS_IDS, TALENT_IDS } from './achievements.js';
 const SLOTS_KEY = 'emberdeep-saves-v2';
 const LEGACY_KEY = 'emberdeep-save-v1';
 const SETTINGS_KEY = 'emberdeep-settings-v1';
@@ -31,6 +32,44 @@ export function cleanKiller(raw) {
   const dmg = Math.round(Number(raw.dmg));
   if (!name || !Number.isFinite(dmg) || dmg < 0) return null;
   return { name, dmg: Math.min(dmg, 1e9), kind: KILLER_KINDS.includes(raw.kind) ? raw.kind : 'melee' };
+}
+
+// ---- account data (TODO 1022/1023): achievements, account counters and the
+// shared stash. Lives beside the slots under its own key, never inside one.
+// Versioned: cleanAccount is also the migration (a missing key, an old shape
+// or a future version all load as clean, bounded data; unknown fields drop).
+const ACCOUNT_KEY = 'emberdeep-account-v1';
+export const ACCOUNT_VERSION = 1;
+export const STASH_SLOTS = 12;
+const PROG_KEYS = ['kills', 'elites', 'acts', 'deaths', 'deepest', 'secrets', 'vaults', 'shrines', 'traps', 'gold', 'level', 'bounties'];
+
+export function blankAccount() {
+  return { v: ACCOUNT_VERSION, ach: {}, prog: {}, classMax: {}, talents: {}, stash: new Array(STASH_SLOTS).fill(null) };
+}
+export function cleanAccount(raw) {
+  const o = blankAccount();
+  if (!raw || typeof raw !== 'object') return o;
+  const num = (v, max) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? Math.min(n, max) : 0; };
+  if (raw.ach && typeof raw.ach === 'object') {
+    for (const id of ACH_IDS) { const t = num(raw.ach[id], 8.64e15); if (t) o.ach[id] = t; }
+  }
+  if (raw.prog && typeof raw.prog === 'object') {
+    for (const k of PROG_KEYS) { const n = num(raw.prog[k], 1e12); if (n) o.prog[k] = n; }
+  }
+  if (raw.classMax && typeof raw.classMax === 'object') {
+    for (const c of CLASS_IDS) { const n = num(raw.classMax[c], 999); if (n) o.classMax[c] = n; }
+  }
+  if (raw.talents && typeof raw.talents === 'object') {
+    for (const id of TALENT_IDS) if (raw.talents[id]) o.talents[id] = 1;
+  }
+  // stash entries are kept as plain objects here; game.js runs them through
+  // the hero-import sanitizer before they can reach a pack
+  if (Array.isArray(raw.stash)) {
+    raw.stash.slice(0, STASH_SLOTS).forEach((it, i) => {
+      if (it && typeof it === 'object' && !Array.isArray(it)) o.stash[i] = it;
+    });
+  }
+  return o;
 }
 
 function readSlots() {
@@ -126,6 +165,21 @@ export const SaveManager = {
     if (isObj(d.player.equipped) === false && d.player.equipped !== undefined) return { ok: false, error: 'That hero file has damaged gear.' };
     const slotId = typeof env.slotId === 'string' ? env.slotId.slice(0, 40) : '';
     return { ok: true, slotId, data: d };
+  },
+
+  loadAccount() {
+    try {
+      const raw = localStorage.getItem(ACCOUNT_KEY);
+      return cleanAccount(raw ? JSON.parse(raw) : null);
+    } catch { return blankAccount(); }
+  },
+
+  saveAccount(acc) {
+    try {
+      localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
+    } catch (err) {
+      console.warn('Failed to write account data.', err);
+    }
   },
 
   loadSettings() {

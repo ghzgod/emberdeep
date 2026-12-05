@@ -2,6 +2,10 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { Input } from './core/input.js';
 import { SaveManager, blankStats, cleanStats, cleanKiller } from './core/save.js';
+import { ACHIEVEMENTS, ACH_BY_ID, ACH_BY_KEY, CLASS_IDS, CLASS_GOAL_LEVEL, TALENT_IDS } from './core/achievements.js';
+import { ACCOUNT_TITLE, ACCOUNT_UNLOCKS, hasUnlock, stashCapacity } from './core/meta.js';
+import { blankBounties, cleanBounties, topUpOffers, bump as bumpBounties, rewardText as bountyRewardText, MAX_ACTIVE as MAX_BOUNTIES_ACTIVE } from './world/bounties.js';
+import { ITEM_SETS } from './entities/loot.js';
 import { audio } from './core/audio.js';
 import { generateDungeon, generateTown, FLOOR, WALL, DOOR, BRIDGE } from './world/dungeon.js';
 import { buildDungeonMeshes, TILE, tileToWorld, worldToTile, setWallCellStage, buildNpcModel } from './world/meshbuilder.js';
@@ -26,6 +30,7 @@ import * as FloorEvents from './world/floorEvents.js';
 import { voice } from './net/voice.js';
 import { ParticleSystem } from './combat/particles.js';
 import { UI } from './ui/ui.js';
+import { Tutorial } from './ui/tutorial.js';
 import { learner } from './ai/learner.js';
 import { roaster } from './ai/roaster.js';
 import { llm } from './ai/llm.js';
@@ -75,6 +80,7 @@ function makeGearGlow(color, size) {
 // Frame-loop constant: states that skip world updates (was an array literal
 // .includes() every frame).
 const LOADOUT_SLOTS = ['weapon', 'helmet', 'chest', 'legs', 'hands', 'trinket', 'offhand'];
+const ACCOUNT_TITLE_TEXT = ACCOUNT_TITLE;
 const PAUSE_STATES = new Set(['dead', 'victory', 'inventory', 'paused', 'shop', 'quest', 'skills', 'story', 'notices', 'chatlog']);
 
 // Shortest-arc angle ease, frame-rate independent (1 - exp(-k*dt)); never spins
@@ -273,6 +279,11 @@ export class Game {
     this._glowTex = makeGlowTexture(); // shared additive glow sprite (impact flashes, flames)
     this.projectiles = new ProjectileSystem(this.scene);
     this.loot = new LootSystem(this.scene);
+    // account data (TODO 1022/1023): achievements + shared stash, beside the slots
+    this.account = SaveManager.loadAccount();
+    this._acctDirty = false;
+    this._stashClean = false;
+    this.bounties = blankBounties();
     this.ui = new UI(this);
     this.touch = new TouchControls(this);
     this.input.game = this; // the gamepad poll (core/gamepad.js) drives game actions through this
@@ -525,6 +536,8 @@ export class Game {
     this.deaths = 0;
     this.run = null;
     this.lifetime = blankStats();
+    this.bounties = blankBounties();
+    if (hasUnlock(this.achCount(), 'starter_potion')) this.player.potions += 1; // account unlock
     this.bossDefeated = false;
     this.actsCleared = 0;
     this.elitesKilled = 0;
@@ -534,6 +547,7 @@ export class Game {
     this._rosalindMet = false; // fresh character: she'll walk up to you once
     this._npcMem = null; // fresh character: the regulars know nothing yet (884)
     this.clearedFloors = {}; // fresh character, nothing culled yet
+    this.tutorialDone = false; // fresh hero: floor 1 runs the tutorial (TODO 1021)
     this.destroyedWallsSession = {}; // fresh session: every wall whole again
     this.destructibleWallHits = {};
     this.ui.buildHotbar(this.player);
@@ -553,6 +567,7 @@ export class Game {
     // old saves carry no stats: they load as zeros. A mid-dungeon refresh
     // resumes the same run instead of starting a new one.
     this.lifetime = cleanStats(data.lifetime);
+    this.bounties = cleanBounties(data.bounties, MAX_FLOOR); // old saves: none
     this.run = null;
     this._keepRun = false;
     if (data.inDungeon && data.run && typeof data.run === 'object') {
@@ -571,10 +586,13 @@ export class Game {
     this._usedBanter = Array.isArray(data.usedBanter) ? data.usedBanter : [];
     this._npcMem = data.npcMem && typeof data.npcMem === 'object' ? data.npcMem : null; // per-NPC memory files (884)
     this.clearedFloors = data.clearedFloors || {}; // absent on pre-feature saves
+    // first-run tutorial (TODO 1021): saves from before it count as done once the hero has any progress
+    this.tutorialDone = typeof data.tutorialDone === 'boolean' ? data.tutorialDone : ((this.player.level || 1) > 1 || this.floor > 1);
     this.destroyedWallsSession = {}; // session-only: never persisted, always fresh
     this.destructibleWallHits = {};
     if (this.floor === MAX_FLOOR && this.bossDefeated) this.floor = MAX_FLOOR + 1;
     this.ui.buildHotbar(this.player);
+    this.achSyncHero();
     // A mid-dungeon refresh drops you back onto the floor you were fighting on,
     // not town. Enemies respawn for that floor (exact combat state isn't saved).
     // MP guests always rejoin through the host's world instead.
@@ -695,6 +713,7 @@ export class Game {
     if (!(n > 0)) return;
     this.lifetime[key] += n;
     if (this.run && !this.inTown) this.run[key] += n;
+    if (key === 'kills' || key === 'elites' || key === 'gold') this.achAdd(key, n);
   }
 
   // Called once, at the moment of death: name the nearest living enemy and
@@ -717,6 +736,7 @@ export class Game {
 
   onPlayerDeath() {
     this.deaths++;
+    this.achAdd('deaths', 1);
     roaster.onPlayerDeath(this, this.player.classDef.name);
     // leave a skeleton where you fell, and tell the room so co-op sees it too
     if (!this.inTown) {
@@ -1464,10 +1484,12 @@ export class Game {
       this.ui.floaters.spawn(p.pos, '🎒 +3 inventory slots!', 'crit');
     } else if (entry.kind === 'gear') {
       p.inventory.push(entry.item);
+      this.onItemAcquired(entry.item);
       audio.play('gear_pickup');
     } else if (entry.kind === 'gamble') {
       const item = gambleItem(this.floor);
       p.inventory.push(item);
+      this.onItemAcquired(item);
       audio.play('gear_pickup');
       if (item.rarity === 'legendary') { // the pinnacle EPIC — fate's rarest gift
         audio.play('level_up');
@@ -1545,8 +1567,10 @@ export class Game {
     const legendaries = p
       ? [...p.inventory, ...Object.values(p.equipped)].filter((i) => i && i.rarity === 'legendary').length
       : 0;
+    const titled = hasUnlock(this.achCount(), 'title') ? { Title: ACCOUNT_TITLE_TEXT } : {};
     return {
       acts,
+      bounties: this.bounties.active.map((b) => ({ id: b.id, title: b.title, text: b.text, n: b.n, goal: b.goal, reward: bountyRewardText(b) })),
       done: this.bossDefeated,
       stats: {
         Floor: this.inTown ? `Embervale (checkpoint ${this.floor})` : this.floorLabelText(),
@@ -1557,6 +1581,7 @@ export class Game {
         Gold: p?.gold ?? 0,
         'Legendaries owned': legendaries,
         'Pack size': `${p?.invSize ?? 12} slots`,
+        ...titled,
       },
     };
   }
@@ -1612,6 +1637,7 @@ export class Game {
     if (!this.player) return null;
     const r = this.player.chooseTalent(slot, id, this);
     if (r.ok && r.cost !== undefined) {
+      this.achTalent(id);
       audio.play('level_up', { volume: 0.35, rate: 1.3 });
       this.ui.openSkills(r.cost > 0 ? `Talent changed for ${r.cost} gold.` : '');
       return null;
@@ -3192,7 +3218,7 @@ export class Game {
 
   openNotices() {
     this.state = 'notices';
-    this.ui.openNotices(this.buildNotices());
+    this.ui.openNotices(this.buildNotices(), this.boardBounties());
   }
 
   // Builds exactly three notices for the board, in priority order: real-world
@@ -3246,6 +3272,246 @@ export class Game {
 
     return [...dynamic, ...staticNotices].slice(0, 3);
   }
+
+  // ---------------- account: achievements, bounties, shared stash ----------------
+  // (TODO 1020 / 1022 / 1023). Counters hook existing chokepoints: statAdd,
+  // killEnemy, loadFloor, onPlayerDeath, equip, chooseTalent, level-up.
+  achCount() { return Object.keys(this.account.ach).length; }
+
+  flushAccount() {
+    this._acctDirty = false;
+    SaveManager.saveAccount(this.account);
+  }
+
+  achValue(key) {
+    const a = this.account;
+    if (key === 'classes20') return CLASS_IDS.filter((c) => (a.classMax[c] || 0) >= CLASS_GOAL_LEVEL).length;
+    if (key === 'talents') return Object.keys(a.talents).length;
+    return a.prog[key] || 0;
+  }
+
+  achCheckKey(key) {
+    const list = ACH_BY_KEY[key];
+    if (!list) return;
+    const v = this.achValue(key);
+    for (const a of list) if (v >= a.goal) this.achUnlock(a.id);
+  }
+
+  achAdd(key, n) {
+    if (!this.account || !(n > 0)) return;
+    this.account.prog[key] = Math.min(1e12, (this.account.prog[key] || 0) + n);
+    this._acctDirty = true;
+    this.achCheckKey(key);
+  }
+
+  achMax(key, v) {
+    if (!this.account || !(v > (this.account.prog[key] || 0))) return;
+    this.account.prog[key] = Math.min(1e12, Math.floor(v));
+    this._acctDirty = true;
+    this.achCheckKey(key);
+  }
+
+  achUnlock(id) {
+    const a = ACH_BY_ID[id];
+    if (!a || this.account.ach[id]) return;
+    const before = this.achCount();
+    this.account.ach[id] = Date.now();
+    this.flushAccount();
+    this.ui.queueAchievementToast('ACHIEVEMENT', a.name, a.hint);
+    const after = before + 1;
+    for (const u of ACCOUNT_UNLOCKS) if (before < u.at && after >= u.at) this.ui.queueAchievementToast('ACCOUNT UNLOCK', u.name, u.desc);
+  }
+
+  // Retroactive sync when a hero loads: an existing character may already
+  // satisfy level, depth, act and talent goals.
+  achSyncHero() {
+    const p = this.player;
+    if (!p) return;
+    this.onHeroLevel(p.level);
+    this.achMax('deepest', this.lifetime.deepest || 0);
+    this.achMax('acts', this.actsCleared || 0);
+    for (const id of Object.values(p.talents || {})) this.achTalent(id);
+  }
+
+  onHeroLevel(level) {
+    const p = this.player;
+    if (!p) return;
+    if (level > (this.account.classMax[p.classId] || 0)) {
+      this.account.classMax[p.classId] = Math.min(999, level);
+      this._acctDirty = true;
+      this.achCheckKey('classes20');
+    }
+    this.achMax('level', level);
+  }
+
+  achTalent(id) {
+    if (!TALENT_IDS.includes(id) || this.account.talents[id]) return;
+    this.account.talents[id] = 1;
+    this._acctDirty = true;
+    this.achCheckKey('talents');
+  }
+
+  checkSetComplete() {
+    const counts = {};
+    for (const it of Object.values(this.player.equipped)) if (it?.setId) counts[it.setId] = (counts[it.setId] || 0) + 1;
+    for (const [id, n] of Object.entries(counts)) if (ITEM_SETS[id] && n >= ITEM_SETS[id].pieces.length) this.achUnlock('set_done');
+  }
+
+  onItemAcquired(item) {
+    if (item?.rarity === 'legendary') this.achUnlock('legend_found');
+  }
+
+  onFloorEntered(floor) {
+    this.achMax('deepest', floor);
+    this.bountyEvent({ what: 'reach', floor });
+  }
+
+  // Called by floorEvents.js setState on every event state change. remote =
+  // a co-op partner did it: shared rooms (trap, vault, secret) still count,
+  // a shrine only counts for whoever prayed.
+  onFloorEvent(type, s, remote = false) {
+    if (type === 'shrine' && s === 1) { if (!remote) { this.achAdd('shrines', 1); this.bountyEvent({ what: 'event', type, floor: this.floor }); } }
+    else if (type === 'vault' && s === 1) { this.achAdd('vaults', 1); this.bountyEvent({ what: 'event', type, floor: this.floor }); }
+    else if (type === 'secret' && s === 1) this.achAdd('secrets', 1);
+    else if (type === 'trap' && s === 1) this._trapPotions = this.lifetime.potions;
+    else if (type === 'trap' && s === 2) {
+      this.achAdd('traps', 1);
+      if (this._trapPotions === this.lifetime.potions) this.achUnlock('trap_dry');
+    }
+  }
+
+  // ---- bounties ----
+  bountyEvent(ctx) {
+    if (!this.bounties.active.length) return;
+    const done = bumpBounties(this.bounties, ctx);
+    if (done.length) this.payBounties(done);
+    this.requestSave();
+  }
+
+  payBounties(list) {
+    const p = this.player;
+    list.forEach((b, i) => {
+      p.gold += b.gold;
+      this.statAdd('gold', b.gold);
+      p.gainXp(b.xp, this);
+      setTimeout(() => this.ui.showQuestComplete(b.title, bountyRewardText(b)), 400 + i * 2600);
+    });
+    this.achAdd('bounties', list.length);
+  }
+
+  boardBounties() {
+    const reach = Math.min(MAX_FLOOR, Math.max(1, this.floor));
+    topUpOffers(this.bounties, reach, this.clearedFloors, MAX_FLOOR);
+    this.requestSave();
+    return {
+      offers: this.bounties.offers.map((b) => ({ id: b.id, title: b.title, text: b.text, reward: bountyRewardText(b) })),
+      activeCount: this.bounties.active.length,
+      max: MAX_BOUNTIES_ACTIVE,
+    };
+  }
+
+  acceptBounty(id) {
+    const bs = this.bounties;
+    if (bs.active.length >= MAX_BOUNTIES_ACTIVE) return `Only ${MAX_BOUNTIES_ACTIVE} bounties at a time.`;
+    const i = bs.offers.findIndex((b) => b.id === id);
+    if (i < 0) return 'That bounty is gone.';
+    bs.active.push(bs.offers.splice(i, 1)[0]);
+    audio.play('parchment_rustle');
+    this.requestSave();
+    return null;
+  }
+
+  abandonBounty(id) {
+    this.bounties.active = this.bounties.active.filter((b) => b.id !== id);
+    this.requestSave();
+  }
+
+  // ---- achievements panel data ----
+  achievementsView() {
+    const a = this.account;
+    const count = this.achCount();
+    const row = (x) => {
+      const t = a.ach[x.id];
+      const prog = x.key ? { cur: Math.min(x.goal, Math.floor(this.achValue(x.key))), goal: x.goal } : null;
+      return { name: x.name, hint: x.hint, done: !!t, date: t ? new Date(t).toLocaleDateString() : '', prog: t ? null : prog };
+    };
+    return {
+      count, total: ACHIEVEMENTS.length,
+      title: hasUnlock(count, 'title') ? ACCOUNT_TITLE_TEXT : '',
+      rows: ACHIEVEMENTS.map((x) => ({ cat: x.cat, ...row(x) })),
+      unlocks: ACCOUNT_UNLOCKS.map((u) => ({ name: u.name, desc: u.desc, at: u.at, done: count >= u.at })),
+    };
+  }
+
+  // ---- shared stash (reached from the blacksmith's shop panel) ----
+  // Every item crossing the stash boundary goes through sanitizeImportedHero,
+  // the same path as hero import (Player.fromSave cleanItem, sanitizeAffixes,
+  // validSetId), then a slot / class check. Consumables stay out.
+  sanitizeStashItems(list) {
+    const out = new Array(list.length).fill(null);
+    const idx = [], items = [];
+    list.forEach((it, i) => {
+      if (it && typeof it === 'object' && !Array.isArray(it) && !it.consumable) { idx.push(i); items.push(it); }
+    });
+    if (!items.length) return out;
+    const clean = this.sanitizeImportedHero({ player: { classId: 'knight', inventory: items } }).player.inventory;
+    clean.forEach((it, k) => {
+      if (!it || !LOADOUT_SLOTS.includes(it.slot) || !it.name) return;
+      if (it.forClass && !CLASSES[it.forClass]) delete it.forClass;
+      if (it.affinity && !CLASSES[it.affinity]) delete it.affinity;
+      if ('ilvl' in it) { const n = Math.floor(Number(it.ilvl)); it.ilvl = Number.isFinite(n) ? Math.min(999, Math.max(1, n)) : 1; }
+      out[idx[k]] = it;
+    });
+    return out;
+  }
+
+  stashView() {
+    const a = this.account;
+    if (!this._stashClean) { a.stash = this.sanitizeStashItems(a.stash); this._stashClean = true; this.flushAccount(); }
+    const cap = stashCapacity(this.achCount());
+    return { cap, slots: a.stash.slice(0, cap) };
+  }
+
+  openStash() {
+    if (this.state !== 'shop') return;
+    this.ui.openStash();
+  }
+
+  stashDeposit(item) {
+    const p = this.player;
+    if (!p.inventory.includes(item)) return null;
+    if (item.consumable) return 'Potions and elixirs cannot be stashed.';
+    const { cap } = this.stashView();
+    const slot = this.account.stash.slice(0, cap).findIndex((x) => !x);
+    if (slot < 0) return 'The stash is full.';
+    const clean = this.sanitizeStashItems([item])[0];
+    if (!clean) return 'That item cannot be stashed.';
+    this.account.stash[slot] = clean;
+    p.inventory = p.inventory.filter((x) => x !== item);
+    this.flushAccount();
+    this.achUnlock('stash_first');
+    audio.play('equip');
+    this.requestSave();
+    return null;
+  }
+
+  stashTake(slot) {
+    const p = this.player;
+    const { cap } = this.stashView();
+    const raw = slot >= 0 && slot < cap ? this.account.stash[slot] : null;
+    if (!raw) return null;
+    if (p.inventory.length >= p.invSize) return 'Your pack is full.';
+    const clean = this.sanitizeStashItems([raw])[0];
+    this.account.stash[slot] = null;
+    this.flushAccount();
+    if (!clean) return 'That item was damaged and is gone.';
+    clean.id = newItemId(); // never collide with an id minted this session
+    p.inventory.push(clean);
+    audio.play('gear_pickup');
+    this.requestSave();
+    return null;
+  }
+
 
   restockFee(vendor) {
     return vendor.type === 'mystery' ? 60 : 25;
@@ -3488,6 +3754,7 @@ export class Game {
     this.floor = floor;
     if (this.run && floor > this.run.deepest) this.run.deepest = floor;
     if (floor > this.lifetime.deepest) this.lifetime.deepest = floor;
+    this.onFloorEntered(floor);
     const theme = themeForFloor(floor);
 
     // stage 1: dungeon layout generation. (showLoading re-asserts the overlay's
@@ -3899,6 +4166,7 @@ export class Game {
         this.kills++;
         this.floorKills++;
         this.statAdd('kills', 1);
+        this.bountyEvent({ what: 'kill', floor: this.floor, typeId: m.typeId, elite: !!m.elite });
         if (m.def) audio.play(m.def.sounds.death, { pos: m.pos, volume: 0.85 });
         this.particles.burst(msg.x, 0.8, msg.z, 22, 0xd8d4c8, { speed: 4, life: 0.7 });
       }
@@ -5688,6 +5956,7 @@ export class Game {
     this.kills++;
     this.floorKills++;
     this.statAdd('kills', 1);
+    this.bountyEvent({ what: 'kill', floor: this.floor, typeId: e.typeId, elite: !!e.elite });
     // Event-driven learning (Obsidian 724): one quick training burst per
     // kill instead of a background every-6s timer - see learner.worker.js.
     learner.notifyEnemyDeath();
@@ -5727,6 +5996,7 @@ export class Game {
 
     if (e.isBoss) {
       this.actsCleared = Math.max(this.actsCleared, this.currentAct());
+      this.achMax('acts', this.actsCleared);
       if (this.currentAct() < 5 && this.floor <= MAX_FLOOR) {
         // act cleared: open the way down to the next act
         this.spawnActExit(e.pos.x, e.pos.z);
@@ -5745,7 +6015,7 @@ export class Game {
     // persisted, and endless floors (51+) always respawn for the infinite grind.
     if ((!net.active || net.isHost) && !this.inTown && this.floor <= MAX_FLOOR
         && this.enemies.every((en) => en.dead)) {
-      if (!this.clearedFloors[this.floor]) this.statAdd('floors', 1);
+      if (!this.clearedFloors[this.floor]) { this.statAdd('floors', 1); this.bountyEvent({ what: 'clear', floor: this.floor }); }
       this.clearedFloors[this.floor] = true;
     }
     this.requestSave();
@@ -6002,6 +6272,7 @@ export class Game {
     p.equipped[item.slot] = item;
     if (prev) p.inventory.push(prev);
     p.recompute();
+    this.checkSetComplete();
     audio.play('equip');
     this.sendLoadout();
     this.requestSave();
@@ -6067,6 +6338,7 @@ export class Game {
   }
 
   flushSave() {
+    if (this._acctDirty) this.flushAccount();
     if (!this.player || !this.savePending || !this.slotId) return;
     this.savePending = false;
     SaveManager.saveSlot(this.slotId, {
@@ -6081,6 +6353,7 @@ export class Game {
       kills: this.kills,
       deaths: this.deaths,
       lifetime: this.lifetime,
+      bounties: this.bounties,
       run: !this.inTown && this.run ? this.run : null,
       bossDefeated: this.bossDefeated,
       actsCleared: this.actsCleared,
@@ -6088,6 +6361,7 @@ export class Game {
       storySeen: this.storySeen,
       vendorMemory: this.vendorMemory,
       clearedFloors: this.clearedFloors, // { floor: true } full clears only
+      tutorialDone: !!this.tutorialDone,
       rosalindMet: !!this._rosalindMet, // she only ever walks up to you ONCE (828)
       usedBanter: (this._usedBanter || []).slice(-30), // the room never repeats itself (781)
       npcMem: this._npcMem || null, // what the regulars know about each other + the player (884)
@@ -6678,6 +6952,7 @@ export class Game {
     this.animateAuras(wdt);
     this.projectiles.update(wdt, this);
     this.loot.update(wdt, this);
+    Tutorial.update(this, wdt);
     this.particles.update(wdt);
     this.updateZones(wdt);
     this.updateTraps(wdt);

@@ -3,6 +3,7 @@ import { CLASSES, buildHeroMesh } from './classes.js';
 import { TALENTS, TALENT_LEVELS } from './skills.js';
 import { buildAnimatedHero, skinToneById, hairToneById, eyeColorById, faceShapeById, hairStyleById } from './heroModel.js';
 import { audio } from '../core/audio.js';
+import { Tutorial } from '../ui/tutorial.js';
 import { itemStatTotals, sanitizeAffixes, validSetId, setBonusTotals } from './loot.js';
 
 export function xpForLevel(level) {
@@ -400,6 +401,7 @@ export class Player {
     this._lastPotionAt = performance.now();
     audio.play('potion_drink');
     this.heal(Math.round(this.maxHp * 0.45 * (1 + 0.08 * this.skillRank('alchemy'))), game);
+    if (game.player === this) Tutorial.onEvent(game, 'potion');
     return true;
   }
 
@@ -449,6 +451,7 @@ export class Player {
       this.comboIndex++;
     }
     this._lastAttackAt = now;
+    if (game.player === this) Tutorial.onEvent(game, 'attack');
     if (this.anim) this.anim.playAttack(variation?.clip);
     audio.play(basic.sound);
     if (basic.kind === 'melee') {
@@ -474,6 +477,7 @@ export class Player {
     this.invulnTimer = Math.max(this.invulnTimer, DODGE_IFRAMES);
     this.faceAimTimer = 0;
     audio.play('dodge_roll');
+    if (game.player === this) Tutorial.onEvent(game, 'dodge');
   }
 
   // Input buffer: a press that lands within INPUT_BUFFER seconds of the action
@@ -528,6 +532,7 @@ export class Player {
     this.faceAimTimer = 0.25; // brief stationary-only facing settle (see update)
     if (this.anim) this.anim.playAttack();
     ab.exec(game, this);
+    if (game.player === this) Tutorial.onEvent(game, 'ability');
   }
 
   // Re-slotting: swap which ability two hotbar slots point to. Cooldowns

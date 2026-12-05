@@ -60,6 +60,8 @@ export class UI {
       settings: $('settings-screen'),
       inventory: $('inventory-screen'),
       shop: $('shop-screen'),
+      ach: $('ach-screen'),
+      stash: $('stash-screen'),
       gameover: $('gameover-screen'),
       victory: $('victory-screen'),
     };
@@ -575,6 +577,11 @@ export class UI {
       if (this.settingsReturnTo === 'pause') this.show('pause');
       else this.show('title');
     };
+    $('btn-title-ach').onclick = () => this.openAchievements('title');
+    $('btn-pause-ach').onclick = () => this.openAchievements('pause');
+    $('btn-ach-close').onclick = () => this.show(this._achReturn || 'title');
+    $('btn-shop-stash').onclick = () => this.game.openStash();
+    $('btn-stash-close').onclick = () => this.closeStash();
     $('btn-resume').onclick = () => this.game.togglePause(false);
     $('btn-pause-quests').onclick = () => { this.game.state = 'quest'; this.openQuestLog(); };
     $('btn-quest-close').onclick = () => { this.game.state = 'playing'; this.hideAll(); };
@@ -1060,8 +1067,9 @@ export class UI {
   // with all three notices pinned side by side, every one fully readable at
   // once - no preview/expand round-trip. A parchment rustle plays on open
   // instead of the generic UI-open blip.
-  openNotices(notices) {
+  openNotices(notices, board = null) {
     this._notices = notices;
+    this._board = board;
     this.renderNotices();
     this.show('notices');
     audio.play('parchment_rustle');
@@ -1076,6 +1084,30 @@ export class UI {
       paper.className = 'notice-paper';
       paper.innerHTML = `<h4>${svgIcon(nt.icon || 'scroll')} ${nt.title}</h4><p>${nt.text}</p>`;
       list.appendChild(paper);
+    }
+    const b = this._board;
+    if (b && b.offers.length) {
+      const head = document.createElement('h3');
+      head.className = 'board-heading';
+      head.textContent = `Bounties (${b.activeCount} of ${b.max} taken)`;
+      list.appendChild(head);
+      for (const o of b.offers) {
+        const paper = document.createElement('div');
+        paper.className = 'notice-paper bounty';
+        paper.innerHTML = `<h4>${svgIcon('swords')} ${o.title}</h4><p>${o.text}</p><p class="bounty-reward">Reward: ${o.reward}</p>`;
+        const btn = document.createElement('button');
+        btn.className = 'menu-btn small';
+        btn.textContent = 'Accept';
+        btn.disabled = b.activeCount >= b.max;
+        btn.onclick = () => {
+          const err = this.game.acceptBounty(o.id);
+          if (err) { audio.play('ui_close'); return; }
+          this._board = this.game.boardBounties();
+          this.renderNotices();
+        };
+        paper.appendChild(btn);
+        list.appendChild(paper);
+      }
     }
   }
 
@@ -1215,6 +1247,29 @@ export class UI {
         </span>`;
       list.appendChild(row);
     }
+    const firstAct = list.firstChild;
+    for (const b of qs.bounties) {
+      const row = document.createElement('div');
+      row.className = 'quest-row active';
+      const pct = Math.round((b.n / b.goal) * 100);
+      row.innerHTML = `
+        <span class="quest-mark">${M.active}</span>
+        <span class="quest-main">
+          <div class="quest-title">Bounty: ${b.title}</div>
+          <div class="quest-obj">${b.text}</div>
+          <div class="quest-progress">
+            <span class="qp-track"><span class="qp-fill" style="width:${pct}%"></span></span>
+            <span class="qp-num">${b.n}/${b.goal}</span>
+          </div>
+          <div class="quest-reward">Reward: ${b.reward}</div>
+        </span>`;
+      const ab = document.createElement('button');
+      ab.className = 'menu-btn small';
+      ab.textContent = 'Abandon';
+      ab.onclick = () => { this.game.abandonBounty(b.id); this.openQuestLog(); };
+      row.appendChild(ab);
+      list.insertBefore(row, firstAct); // live bounties sit above the act chain
+    }
     if (qs.done) {
       const row = document.createElement('div');
       row.className = 'quest-row active';
@@ -1297,6 +1352,7 @@ export class UI {
     $('shop-title').textContent = vendor.name;
     $('shop-tagline').textContent = fl.tag;
     $('shop-gold').innerHTML = `<span class="coin-stack"><span class="coin"></span><span class="coin c2"></span></span> <b>${p.gold}</b>`;
+    $('btn-shop-stash').classList.toggle('hidden', vendor.type !== 'gear');
     const fee = this.game.restockFee(vendor);
     $('btn-shop-restock').textContent = `↻ Restock wares — ${fee}g`;
     $('btn-shop-restock').disabled = p.gold < fee;
@@ -2127,7 +2183,10 @@ export class UI {
     $('interact-prompt').onclick = () => g.doInteract();
     // universal corner ✕ on every panel overlay (works without a keyboard)
     document.querySelectorAll('.overlay-close').forEach((btn) => {
-      btn.onclick = () => { g.state = 'playing'; this.hideAll(); };
+      const back = btn.dataset.close;
+      if (back === 'achievements') btn.onclick = () => this.show(this._achReturn || 'title');
+      else if (back === 'stash') btn.onclick = () => this.closeStash();
+      else btn.onclick = () => { g.state = 'playing'; this.hideAll(); };
     });
   }
 
@@ -2856,6 +2915,124 @@ export class UI {
     $('relic-reveal').classList.remove('hidden');
   }
 
+  // ---------- achievements panel ----------
+  openAchievements(from) {
+    this._achReturn = from;
+    const v = this.game.achievementsView();
+    $('ach-count').innerHTML = `<b>${v.count}</b> of <b>${v.total}</b> unlocked${v.title ? ` · Title: ${v.title}` : ''}`;
+    const list = $('ach-list');
+    list.innerHTML = '';
+    const M = UI.QUEST_MARKS;
+    const cats = [['combat', 'Combat'], ['exploration', 'Exploration'], ['collection', 'Collection'], ['mastery', 'Mastery']];
+    for (const [cat, label] of cats) {
+      const h = document.createElement('div');
+      h.className = 'skills-branch';
+      h.textContent = label;
+      list.appendChild(h);
+      for (const r of v.rows.filter((x) => x.cat === cat)) {
+        const row = document.createElement('div');
+        row.className = `quest-row ${r.done ? 'done' : 'locked'}`;
+        const bar = r.prog && r.prog.goal > 1 ? `
+          <div class="quest-progress"><span class="qp-track"><span class="qp-fill" style="width:${Math.round((r.prog.cur / r.prog.goal) * 100)}%"></span></span><span class="qp-num">${r.prog.cur}/${r.prog.goal}</span></div>` : '';
+        row.innerHTML = `
+          <span class="quest-mark">${r.done ? M.done : M.locked}</span>
+          <span class="quest-main">
+            <div class="quest-title">${r.name}</div>
+            <div class="quest-obj">${r.hint}</div>${bar}
+            ${r.done ? `<div class="quest-reward">Unlocked ${r.date}</div>` : ''}
+          </span>`;
+        list.appendChild(row);
+      }
+    }
+    const h = document.createElement('div');
+    h.className = 'skills-branch';
+    h.textContent = 'Account Unlocks';
+    list.appendChild(h);
+    for (const u of v.unlocks) {
+      const row = document.createElement('div');
+      row.className = `quest-row ${u.done ? 'done' : 'locked'}`;
+      row.innerHTML = `
+        <span class="quest-mark">${u.done ? M.done : M.locked}</span>
+        <span class="quest-main">
+          <div class="quest-title">${u.name}</div>
+          <div class="quest-obj">${u.desc}</div>
+          <div class="quest-reward">${u.done ? 'Unlocked' : `At ${u.at} achievements`}</div>
+        </span>`;
+      list.appendChild(row);
+    }
+    this.show('ach');
+    audio.play('ui_open');
+  }
+
+  // Queued achievement / account-unlock toast: one at a time, same chip as
+  // the quest-complete toast.
+  queueAchievementToast(head, name, sub) {
+    (this._achQ ||= []).push({ head, name, sub });
+    if (!this._achBusy) this._nextAchToast();
+  }
+
+  _nextAchToast() {
+    const t = this._achQ.shift();
+    const el = $('ach-toast');
+    if (!t || !el) { this._achBusy = false; return; }
+    this._achBusy = true;
+    el.classList.remove('hidden');
+    el.innerHTML = `<span class="qt-head"><span class="qt-check">${svgIcon('trophy')}</span>${t.head}</span>
+      <div class="toast-sub">${t.name}</div>
+      <div class="qt-reward">${t.sub}</div>`;
+    el.style.animation = 'none';
+    void el.offsetWidth;
+    el.style.animation = '';
+    audio.play('level_up', { volume: 0.35, rate: 1.4 });
+    setTimeout(() => { el.classList.add('hidden'); this._nextAchToast(); }, 3600);
+  }
+
+  // ---------- shared stash ----------
+  openStash(note = '') {
+    this.renderStash(note);
+    this.show('stash');
+    audio.play('ui_open');
+  }
+
+  closeStash() {
+    if (this.game.activeVendor) this.renderShop(this.game.activeVendor);
+    this.show('shop');
+  }
+
+  renderStash(note = '') {
+    const g = this.game, p = g.player, v = g.stashView();
+    const used = v.slots.filter(Boolean).length;
+    $('stash-note').textContent = note || 'Shared by every hero on this device.';
+    $('stash-head').textContent = `Stash ${used} of ${v.cap}`;
+    const row = (item, pill, onclick) => {
+      const el = document.createElement('div');
+      el.className = `shop-item r-${item.rarity}`;
+      el.innerHTML = `
+        <span class="shop-item-icon"><img class="shop-item-pic" src="${makeItemIcon(item)}" alt=""></span>
+        <span class="shop-item-name">${item.name}<small>${RARITIES[item.rarity].name} ${item.slot}</small></span>
+        <span class="shop-item-price">${pill}</span>`;
+      el.onclick = onclick;
+      return el;
+    };
+    const list = $('stash-list');
+    list.innerHTML = '';
+    v.slots.forEach((item, i) => {
+      if (!item) {
+        const el = document.createElement('div');
+        el.className = 'shop-item disabled';
+        el.innerHTML = '<span class="shop-item-name">Empty slot</span>';
+        list.appendChild(el);
+        return;
+      }
+      list.appendChild(row(item, 'Take', () => this.renderStash(g.stashTake(i) || '')));
+    });
+    const pack = $('stash-pack');
+    pack.innerHTML = '';
+    const items = p.inventory.filter((it) => !it.consumable);
+    if (!items.length) pack.innerHTML = '<div class="shop-empty">Nothing in your pack<br>can be stored.</div>';
+    for (const it of items) pack.appendChild(row(it, 'Store', () => this.renderStash(g.stashDeposit(it) || '')));
+  }
+
   // ---------- toasts/banners ----------
   showLevelUp(level) {
     const toast = $('levelup-toast');
@@ -2863,6 +3040,7 @@ export class UI {
     // Device-appropriate hint for where the mastery point is spent: the K key on
     // desktop, the Mastery button on touch.
     const masteryHint = isTouchDevice() ? 'open Mastery' : '(K)';
+    this.game.onHeroLevel?.(level);
     toast.innerHTML = `LEVEL ${level}!<div class="toast-sub">+1 mastery point ${masteryHint} · fully restored</div>`;
     toast.style.animation = 'none';
     void toast.offsetWidth; // restart animation

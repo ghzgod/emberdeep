@@ -29,6 +29,7 @@
       <div class="menu-buttons">
         <button id="btn-single" class="menu-btn">Single Player</button>
         <button id="btn-multi" class="menu-btn">Multiplayer</button>
+        <button id="btn-title-ach" class="menu-btn">Achievements</button>
         <button id="btn-title-settings" class="menu-btn">Settings</button>
       </div>
       <p class="hint" id="build-info"></p>
@@ -84,6 +85,7 @@
             <div id="shop-sell-list"></div>
           </div>
         </div>
+        <button id="btn-shop-stash" class="menu-btn small hidden">Shared Stash</button>
         <button id="btn-shop-close" class="menu-btn">Leave</button>
       </div>
     </div>
@@ -362,6 +364,33 @@
       </div>
     </div>
 
+    <!-- Achievements (account-wide) -->
+    <div id="ach-screen" class="overlay panel">
+      <button class="overlay-close" data-close="achievements" title="Close">✕</button>
+      <h2 class="screen-heading">Achievements</h2>
+      <p id="ach-count" class="skills-points"></p>
+      <div id="ach-list"></div>
+      <div class="menu-buttons"><button id="btn-ach-close" class="menu-btn small">Close</button></div>
+    </div>
+
+    <!-- Shared stash (account-wide, reached from the blacksmith) -->
+    <div id="stash-screen" class="overlay panel">
+      <button class="overlay-close" data-close="stash" title="Close">✕</button>
+      <h2 class="screen-heading">Shared Stash</h2>
+      <p id="stash-note" class="skills-points"></p>
+      <div class="shop-columns" id="stash-columns">
+        <div class="shop-col">
+          <h3><span id="stash-head">Stash</span></h3>
+          <div id="stash-list"></div>
+        </div>
+        <div class="shop-col">
+          <h3><span>Pack</span></h3>
+          <div id="stash-pack"></div>
+        </div>
+      </div>
+      <div class="menu-buttons"><button id="btn-stash-close" class="menu-btn small">Back</button></div>
+    </div>
+
     <!-- Notice board -->
     <div id="notices-screen" class="overlay panel">
       <button class="overlay-close" data-close="notices" title="Close">✕</button>
@@ -404,6 +433,7 @@
         <button id="btn-resume" class="menu-btn">Resume</button>
         <button id="btn-pause-quests" class="menu-btn">Quest Log</button>
         <button id="btn-pause-skills" class="menu-btn">Mastery</button>
+        <button id="btn-pause-ach" class="menu-btn">Achievements</button>
         <button id="btn-pause-settings" class="menu-btn">Settings</button>
         <button id="btn-pause-fullscreen" class="menu-btn fs-btn" data-fs-label>Fullscreen</button>
         <button id="btn-quit-title" class="menu-btn">Save & Quit to Title</button>
@@ -486,6 +516,9 @@
 
     <!-- Quest complete toast (act boss slain: title + the reward it paid) -->
     <div id="quest-toast" class="hidden"></div>
+
+    <!-- Achievement toast (queued, one at a time) -->
+    <div id="ach-toast" class="hidden"></div>
 
     <!-- Floor transition -->
     <div id="floor-banner" class="hidden"></div>

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { audio } from '../core/audio.js';
+import { Tutorial } from '../ui/tutorial.js';
 
 // Gear generation with rarity tiers + world drop entities.
 
@@ -687,6 +688,7 @@ export class LootSystem {
   }
 
   pickup(d, game) {
+    Tutorial.onEvent(game, 'pickup');
     const p = game.player;
     if (d.kind === 'gold') {
       // Greed mastery + an offhand's goldFind proc stack additively.
@@ -719,6 +721,7 @@ export class LootSystem {
         return;
       }
       p.inventory.push(d.item);
+      game.onItemAcquired?.(d.item); // achievements (legendary finds)
       audio.play('gear_pickup');
       game.ui.floaters.spawn(p.pos, d.item.name, RARITIES[d.item.rarity].css === 'common' ? '' : 'crit');
       if (d.did) game.onDropPickedUp(d.did); // networked drop — remove it for everyone

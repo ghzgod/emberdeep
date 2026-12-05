@@ -177,6 +177,7 @@ function setState(game, i, s, remote) {
   const rt = _rts[i];
   if (!rt || rt.ev.s === s) return;
   rt.ev.s = s;
+  game.onFloorEvent?.(rt.ev.type, s, remote); // achievements + bounties
   apply(game, rt, true);
   game.ui?.minimap?.refreshTile(rt.ev.type === 'secret' ? rt.ev.x : null, rt.ev.y);
   if (!remote && net.active) net.send({ t: 'fevt', i, s });
