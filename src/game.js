@@ -349,7 +349,10 @@ export class Game {
     this.applyQuality();
 
     perfHud.init();
-    this.clock = new THREE.Clock();
+    // THREE.Clock is deprecated (r183). Timer is fed the rAF timestamp in frame()
+    // and, once connected to the document, ignores time spent in a hidden tab.
+    this.timer = new THREE.Timer();
+    this.timer.connect?.(document);
     this.renderer.setAnimationLoop((t) => this.frame(t));
   }
 
@@ -953,6 +956,7 @@ export class Game {
     if (this.camZoom > 0.95) this.camZoom = 0.95; // don't enter already zoomed past the walls (919)
     const theme = themeForFloor(1);
     this.setupTorchLights({ ...theme, accent: 0xffb877 });
+    this._prewarmScene(); // fire and forget: parallel compile, load stays synchronous
     this.ui.minimap.setDungeon(this.dungeon);
     this.ui.showFloorBanner('THE SLEEPING GOLEM', 'Rest a while, hero', true);
     audio.stopMusic(); // NO mp3 track in the tavern (880): the procedural LIVE
@@ -1064,6 +1068,7 @@ export class Game {
     this.setTownAtmosphere(true);
     const theme = themeForFloor(1);
     this.setupTorchLights({ ...theme, accent: 0xffb877 });
+    this._prewarmScene(); // fire and forget: parallel compile, load stays synchronous
     this.ui.minimap.setDungeon(this.dungeon);
     this.ui.showFloorBanner('THE SLEEPING GOLEM', 'Upstairs, guest rooms', true);
     audio.stopMusic(); // procedural lute (880) carries the upstairs too
@@ -1108,6 +1113,7 @@ export class Game {
     this.setTownAtmosphere(true);
     const theme = themeForFloor(1);
     this.setupTorchLights({ ...theme, accent: 0xffb877 });
+    this._prewarmScene(); // fire and forget: parallel compile, load stays synchronous
     this.ui.minimap.setDungeon(this.dungeon);
     this.ui.showFloorBanner('THE SLEEPING GOLEM', 'Cellar — barrels and cobwebs', true);
     audio.stopMusic();
@@ -1199,6 +1205,7 @@ export class Game {
     this.setTownAtmosphere(true);
 
     this.setupTorchLights(theme);
+    this._prewarmScene(); // fire and forget: parallel compile, load stays synchronous
     this.ui.minimap.setDungeon(this.dungeon);
     this.ui.showFloorBanner(0, 'Embervale — rest, trade, prepare');
     audio.playMusic('tavern'); // town uses the calm tavern theme — no cave water drips
@@ -3512,7 +3519,8 @@ export class Game {
     // first frame it becomes visible - enemies stepping into view, the first
     // fireball, the first loot beam - and each compile is a visible mid-
     // combat hitch. Doing it here folds the cost into the loading screen.
-    try { this.renderer.compile(this.scene, this.camera); } catch { /* best-effort */ }
+    this.ui.showLoading(0.95, 'Preparing shaders…');
+    await this._prewarmScene();
 
     // floor ready + player placed: drop the loading screen.
     this.ui.setLoadingProgress(1, 'Ready');
@@ -3522,6 +3530,74 @@ export class Game {
     // act-opening lore card, once per save
     if (floor <= MAX_FLOOR && actFloorOf(floor) === 1) {
       this.showStory('act' + actOfFloor(floor));
+    }
+  }
+
+  // Compile every shader program and upload every texture the scene can need
+  // before the first frame, so the first fight does not hitch. compileAsync
+  // uses KHR_parallel_shader_compile (non-blocking); any failure falls back to
+  // the sync compile and never blocks loading. Pooled projectiles/flames are
+  // invisible and compile skips invisible objects, so shared-material clones of
+  // them (plus a ring-shockwave material pair that particles.ring() builds
+  // lazily) sit in a temp group parked 5km below the world, frustum-culled so
+  // nothing draws. Geometry and shared materials are never disposed.
+  async _prewarmScene() {
+    const r = this.renderer, scene = this.scene;
+    const tmp = new THREE.Group();
+    tmp.position.y = -5000;
+    const ownMats = [], ownGeos = [];
+    try {
+      const pr = this.projectiles;
+      const p0 = pr?.pool?.[0];
+      if (p0) for (const k of ['shard', 'fireball', 'arrowGroup', 'glow', 'arrowGlow']) {
+        if (p0[k]) { const c = p0[k].clone(); c.visible = true; c.traverse((o) => { o.visible = true; }); tmp.add(c); }
+      }
+      const fm = pr?.flamePool?.[0]?.mesh;
+      if (fm) { const c = fm.clone(); c.visible = true; tmp.add(c); }
+      const ringMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, flatShading: true, transparent: true, opacity: 0.85, depthWrite: false });
+      const spikeMat = ringMat.clone();
+      const ringGeo = new THREE.TorusGeometry(1, 0.1, 4, 8), spikeGeo = new THREE.ConeGeometry(0.1, 0.3, 4);
+      ownMats.push(ringMat, spikeMat); ownGeos.push(ringGeo, spikeGeo);
+      tmp.add(new THREE.Mesh(ringGeo, ringMat), new THREE.InstancedMesh(spikeGeo, spikeMat, 1));
+      scene.add(tmp);
+      // Not renderer.compileAsync: its readiness poll runs in its own timer and
+      // throws (uncatchable here) when a floor teardown disposes a material it
+      // is still waiting on. compile() queues every program (parallel compile
+      // where KHR_parallel_shader_compile exists); we poll readiness ourselves,
+      // tolerating disposed materials, capped at 3s.
+      const mats = new Set();
+      scene.traverse((o) => { const m = o.material; if (m) for (const mm of Array.isArray(m) ? m : [m]) mats.add(mm); });
+      try { r.compile(scene, this.camera); } catch { /* best-effort */ }
+      const t0 = performance.now();
+      await new Promise((resolve) => {
+        const tick = () => {
+          let ready = true;
+          for (const m of mats) {
+            const prog = r.properties.get(m)?.currentProgram;
+            if (prog && prog.isReady && !prog.isReady()) { ready = false; break; }
+          }
+          if (ready || performance.now() - t0 > 3000) resolve();
+          else setTimeout(tick, 16);
+        };
+        tick();
+      });
+      if (r.initTexture) {
+        const seen = new Set();
+        const up = (t) => {
+          if (t && t.isTexture && !seen.has(t.uuid)) { seen.add(t.uuid); try { r.initTexture(t); } catch { /* skip */ } }
+        };
+        scene.traverse((o) => {
+          const m = o.material;
+          if (!m) return;
+          for (const mm of Array.isArray(m) ? m : [m]) {
+            up(mm.map); up(mm.normalMap); up(mm.emissiveMap); up(mm.roughnessMap); up(mm.metalnessMap); up(mm.aoMap); up(mm.alphaMap);
+          }
+        });
+      }
+    } catch { /* best-effort */ } finally {
+      scene.remove(tmp);
+      for (const m of ownMats) m.dispose();
+      for (const g of ownGeos) g.dispose();
     }
   }
 
@@ -6045,7 +6121,7 @@ export class Game {
     // so on a 120Hz/ProMotion display it would draw 120fps for no visible benefit.
     // We hold ~60fps during active combat and drop to ~30fps when idle (in town,
     // no living enemy near, or no recent input) to cut CPU/battery drain. Skipped
-    // vsyncs do not consume clock.getDelta(), so dt below stays sane.
+    // vsyncs do not consume timer.getDelta(), so dt below stays sane.
     const minGap = this._minFrameInterval(now);
     if (this._lastFrameT !== undefined && now - this._lastFrameT < minGap) return;
     // Phase-locked cap: advance the frame clock by whole steps of minGap
@@ -6055,14 +6131,15 @@ export class Game {
     // world visibly juddering while moving or rotating. The max() guard
     // resyncs after long stalls (tab hidden) so we never fast-forward.
     this._lastFrameT = this._lastFrameT === undefined ? now : Math.max(this._lastFrameT + minGap, now - minGap);
-    const dt = Math.min(0.05, this.clock.getDelta());
+    this.timer.update(now);
+    const dt = Math.min(0.05, this.timer.getDelta());
     perfHud.begin(now);
     this._dynRes(now, minGap <= 16);
 
     // Tab backgrounded: browsers keep firing rAF at ~1fps, which would let
     // enemies keep attacking (and could kill/relocate the player) while you're
     // on another tab. Freeze ALL gameplay until the tab is visible again — the
-    // clock delta above is still consumed so no giant step fires on return.
+    // timer delta above is still consumed so no giant step fires on return.
     if (document.hidden) return;
 
     if (this.state === 'playing') {
