@@ -1,4 +1,5 @@
 import { audio } from '../core/audio.js';
+import { speechGain } from './speechLevel.js';
 
 // Kokoro (Misaki G2P) mispronounces raw game text: it reads emoji/symbols aloud,
 // pauses awkwardly on em-dashes and ellipses, spells out ALL-CAPS words letter by
@@ -519,7 +520,7 @@ class NeuralVoice {
     src.buffer = buf;
     if (rate && rate !== 1) src.playbackRate.value = rate;
     const gain = audio.ctx.createGain();
-    gain.gain.value = this.volume ?? 0.9;
+    gain.gain.value = (this.volume ?? 0.9) * speechGain(audioData, sr);
     src.connect(gain);
     gain.connect(audio.sfxGain);
     src.start();

@@ -16,6 +16,9 @@
 // Everything degrades gracefully: if the model, runtime or phonemizer fails
 // to load, speak() returns false and the caller falls back to Kokoro.
 
+import { audio } from '../core/audio.js';
+import { speechGain } from './speechLevel.js';
+
 const SAMPLE_RATE = 24000; // KittenTTS Nano's native output rate
 const CACHE_MAX = 64;      // synthesized-line LRU cap (~short lines, small)
 
@@ -102,17 +105,20 @@ class LiteVoice {
       if (this.status !== 'ready') return false;
       const { pcm, sr } = await this._synth(text, voice, speed);
       if (!pcm || !pcm.length) return false;
-      if (!this._ctx) this._ctx = new (window.AudioContext || window.webkitAudioContext)();
-      if (this._ctx.state === 'suspended') await this._ctx.resume().catch(() => {});
-      const buf = this._ctx.createBuffer(1, pcm.length, sr);
+      // Play on the game's context through the SFX bus so the master and SFX
+      // sliders apply (a private context bypassed them); the private one is
+      // only a fallback if the engine never initialised.
+      const ctx = audio.ctx || (this._ctx ||= new (window.AudioContext || window.webkitAudioContext)());
+      if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
+      const buf = ctx.createBuffer(1, pcm.length, sr);
       buf.copyToChannel(pcm, 0);
       try { this._current?.stop(); } catch { /* already ended */ }
-      const src = this._ctx.createBufferSource();
+      const src = ctx.createBufferSource();
       src.buffer = buf;
       src.playbackRate.value = rate;
-      const g = this._ctx.createGain();
-      g.gain.value = Math.max(0, Math.min(1, volume));
-      src.connect(g); g.connect(this._ctx.destination);
+      const g = ctx.createGain();
+      g.gain.value = Math.max(0, Math.min(1, volume)) * speechGain(pcm, sr);
+      src.connect(g); g.connect(ctx === audio.ctx && audio.sfxGain ? audio.sfxGain : ctx.destination);
       src.start();
       this._current = src;
       try { onStart?.(); } catch { /* caption hook is best-effort */ }

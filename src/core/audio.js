@@ -70,6 +70,21 @@ const UI_SYNTH = {
   ui_close: { type: 'sine',     f0: 640, f1: 400, dur: 0.15, gain: 0.09 },
 };
 
+// Per-sound output trims (dB) for the synthesized sounds, measured 2026-12-04
+// (EBU R128, rendered at sfx=master=1). One-shots target -16 LUFS max momentary
+// like the sampled clips, UI -30, combat loop -24 integrated, hearth fire -30,
+// heartbeat -26, ambience beds -30 integrated.
+const SYNTH_TRIM_DB = {
+  ui_hover: 17.4, ui_click: 10.7, ui_open: 7.2, ui_close: 7.1, parchment: 23.4,
+  blink: 12.4, war_cry_male: -1.0, war_cry_female: -3.7,
+  atk_hiss: 36.2, atk_chill: 19.2, atk_bite: 19.4, atk_claw: 21.4,
+  ghost_moan: 12.0, ghost_wail: 32.9, ghost_keen: 17.7, ghost_rattle: 49.0,
+  hurt_knight: 11.9, hurt_mage: 12.7, hurt_ranger: 10.6, hurt_default: 11.7,
+  rooster: 10.5, pour: 36.4, whirl: 21.1, heartbeat: 9.2, fire: 10.9,
+};
+const AMB_TRIM_DB = { town: 10.9, tavern: 5.0, 'dungeon-wet': 0.1, 'dungeon-dry': -0.7 };
+const dbToGain = (db) => Math.pow(10, db / 20);
+
 const MUSIC = {
   // generic fallbacks (kept: they cover any act track that fails to load)
   dungeon: 'audio/music_dungeon.mp3',
@@ -136,7 +151,15 @@ export class AudioEngine {
     if (this.ctx) return;
     this.ctx = new (window.AudioContext || window.webkitAudioContext)();
     this.masterGain = this.ctx.createGain();
-    this.masterGain.connect(this.ctx.destination);
+    // master safety limiter: catches any peak the per-sound trims leave hot
+    this.limiter = this.ctx.createDynamicsCompressor();
+    this.limiter.threshold.value = -3;
+    this.limiter.knee.value = 0;
+    this.limiter.ratio.value = 20;
+    this.limiter.attack.value = 0.003;
+    this.limiter.release.value = 0.12;
+    this.masterGain.connect(this.limiter);
+    this.limiter.connect(this.ctx.destination);
     this.musicGain = this.ctx.createGain();
     this.musicGain.connect(this.masterGain);
     this.sfxGain = this.ctx.createGain();
@@ -194,9 +217,17 @@ export class AudioEngine {
 
   setListener(x, z) { this.listener.x = x; this.listener.z = z; }
 
+  // Output node for one synthesized sound: its loudness trim, then the SFX bus.
+  _trimOut(key) {
+    const g = this.ctx.createGain();
+    g.gain.value = dbToGain(SYNTH_TRIM_DB[key] ?? 0);
+    g.connect(this.sfxGain || this.ctx.destination);
+    return g;
+  }
+
   // play('sword_swing', { pos: {x, z}, volume, rate, throttleMs })
   // Procedural UI blip: soft osc tone with a quick attack + exponential decay.
-  _playUI(name) {
+  _playUI(name, volume = 1) {
     const s = UI_SYNTH[name];
     if (!this.ctx || this.ctx.state !== 'running' || !s) return;
     const t = this.ctx.currentTime;
@@ -206,10 +237,10 @@ export class AudioEngine {
     if (s.f1 !== s.f0) osc.frequency.exponentialRampToValueAtTime(s.f1, t + s.dur);
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(s.gain, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0001, s.gain * volume), t + 0.008);
     g.gain.exponentialRampToValueAtTime(0.0001, t + s.dur);
     osc.connect(g);
-    g.connect(this.sfxGain || this.ctx.destination);
+    g.connect(this._trimOut(name));
     osc.start(t);
     osc.stop(t + s.dur + 0.03);
   }
@@ -230,7 +261,7 @@ export class AudioEngine {
       vol *= Math.max(0, 1 - dist / AUDIBLE_RANGE) ** 1.5;
     }
     if (vol <= 0.01) return;
-    const out = this.sfxGain || this.ctx.destination;
+    const out = this._trimOut('blink');
 
     // (1) whoosh: bandpassed noise sweeping up as the caster blurs away
     const dur = 0.2;
@@ -282,7 +313,7 @@ export class AudioEngine {
     if (!this.ctx || this.ctx.state !== 'running') return;
     const t = this.ctx.currentTime;
     const vol = (opts.volume ?? 1) * 0.55;
-    const out = this.sfxGain || this.ctx.destination;
+    const out = this._trimOut('parchment');
     const bursts = 6;
     for (let i = 0; i < bursts; i++) {
       const start = t + i * 0.045 + Math.random() * 0.02;
@@ -345,9 +376,9 @@ export class AudioEngine {
       vol *= Math.max(0, 1 - dist / AUDIBLE_RANGE) ** 1.5;
     }
     if (vol <= 0.01) return;
-    const out = this.sfxGain || this.ctx.destination;
 
     const male = gender !== 'female';
+    const out = this._trimOut(male ? 'war_cry_male' : 'war_cry_female');
     // Male: deep roar (~140Hz->75Hz), sawtooth, heavy distortion, chest formants.
     // Female: fierce shout (~330Hz->220Hz), sawtooth, brighter/sharper formants,
     // lighter but still gritty distortion.
@@ -439,7 +470,7 @@ export class AudioEngine {
     this.stopWhirl(); // never let two loops stack
     const t = this.ctx.currentTime;
     const vol = Math.max(0, Math.min(1, opts.volume ?? 0.5));
-    const out = this.sfxGain || this.ctx.destination;
+    const out = this._trimOut('whirl');
 
     const src = this.ctx.createBufferSource();
     src.buffer = this._noise();
@@ -461,7 +492,7 @@ export class AudioEngine {
     src.start(t, Math.random() * 1.5);
     lfo.start(t);
 
-    const handle = { src, g, lfo, peak };
+    const handle = { src, g, lfo, peak, trim: out };
     this._whirl = handle;
     return handle;
   }
@@ -483,6 +514,7 @@ export class AudioEngine {
     setTimeout(() => {
       try { h.src.stop(); } catch {}
       try { h.lfo.stop(); } catch {}
+      try { h.trim.disconnect(); } catch {}
     }, 160);
   }
 
@@ -495,6 +527,7 @@ export class AudioEngine {
   startHeartbeat() {
     if (this._heartbeat || !this.ctx) return;
     const beatMs = 968; // ~62bpm
+    const out = this._trimOut('heartbeat'); // one trim node reused for every beat
     const thump = (delaySec, gainMul) => {
       if (!this.ctx || this.ctx.state !== 'running') return;
       const t = this.ctx.currentTime + delaySec;
@@ -507,7 +540,7 @@ export class AudioEngine {
       g.gain.exponentialRampToValueAtTime(0.15 * gainMul, t + 0.02);
       g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
       o.connect(g);
-      g.connect(this.sfxGain || this.ctx.destination);
+      g.connect(out);
       o.start(t); o.stop(t + 0.22);
     };
     const beat = () => {
@@ -517,10 +550,16 @@ export class AudioEngine {
     };
     beat();
     this._heartbeat = setInterval(beat, beatMs);
+    this._heartbeatTrim = out;
   }
 
   stopHeartbeat() {
     if (this._heartbeat) { clearInterval(this._heartbeat); this._heartbeat = null; }
+    if (this._heartbeatTrim) {
+      const trim = this._heartbeatTrim;
+      this._heartbeatTrim = null;
+      setTimeout(() => { try { trim.disconnect(); } catch {} }, 500); // let the last thumps ring out
+    }
   }
 
   // Fireplace crackle (Obsidian 717): a soft lowpassed noise bed (the fire's
@@ -531,10 +570,10 @@ export class AudioEngine {
   startFireCrackle() {
     if (this._fire || !this.ctx || this.ctx.state !== 'running') return;
     const t = this.ctx.currentTime;
-    const out = this.sfxGain || this.ctx.destination;
+    const trim = this._trimOut('fire');
     const level = this.ctx.createGain(); // distance-driven master for the whole fire
     level.gain.setValueAtTime(0.0001, t);
-    level.connect(out);
+    level.connect(trim);
     // noise bed
     const src = this.ctx.createBufferSource();
     src.buffer = this._noise();
@@ -545,7 +584,7 @@ export class AudioEngine {
     src.connect(lp); lp.connect(bedG); bedG.connect(level);
     src.start(t, Math.random() * 1.5);
     // random pops: short bright bandpassed bursts on a self-rescheduling timer
-    const handle = { src, level, popT: null, dead: false };
+    const handle = { src, level, trim, popT: null, dead: false };
     const pop = () => {
       if (handle.dead || !this.ctx || this.ctx.state !== 'running') return;
       const pt = this.ctx.currentTime;
@@ -592,13 +631,13 @@ export class AudioEngine {
       h.level.gain.cancelScheduledValues(t);
       h.level.gain.setTargetAtTime(0.0001, t, 0.08);
     } catch { /* context gone */ }
-    setTimeout(() => { try { h.src.stop(); } catch {} }, 300);
+    setTimeout(() => { try { h.src.stop(); } catch {} try { h.trim.disconnect(); } catch {} }, 300);
   }
 
   play(name, opts = {}) {
     if (!this.ctx || this.ctx.state !== 'running') return;
     // UI blips are synthesized, not sampled — softer and more pleasant.
-    if (UI_SYNTH[name]) { this._playUI(name); return; }
+    if (UI_SYNTH[name]) { this._playUI(name, opts.volume ?? 1); return; }
     // Blink is synthesized (shimmer/whoosh teleport) rather than sampled.
     if (name === 'blink') { this.blinkSound(opts); return; }
     // War Cry is synthesized (scary gendered battle yell) rather than sampled.
@@ -708,6 +747,7 @@ export class AudioEngine {
       claw:  { f0: 1000, f1: 260, q: 0.9, dur: 0.24, gain: 0.42, tone: { type: 'sawtooth', tf0: 120, tf1: 65, tg: 0.08 } },
     }[kind];
     if (!P) return;
+    const out = this._trimOut('atk_' + kind);
     const t = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
     src.buffer = this._noise();
@@ -719,7 +759,7 @@ export class AudioEngine {
     g.gain.setValueAtTime(0.0001, t);
     g.gain.exponentialRampToValueAtTime(P.gain * vol, t + 0.02);
     g.gain.exponentialRampToValueAtTime(0.0001, t + P.dur);
-    src.connect(f); f.connect(g); g.connect(this.sfxGain);
+    src.connect(f); f.connect(g); g.connect(out);
     src.start(t, Math.random() * 2, P.dur + 0.05);
     if (P.tone) {
       const o = this.ctx.createOscillator();
@@ -730,7 +770,7 @@ export class AudioEngine {
       og.gain.setValueAtTime(0.0001, t);
       og.gain.exponentialRampToValueAtTime(P.tone.tg * vol, t + 0.02);
       og.gain.exponentialRampToValueAtTime(0.0001, t + P.dur);
-      o.connect(og); og.connect(this.sfxGain);
+      o.connect(og); og.connect(out);
       o.start(t); o.stop(t + P.dur + 0.1);
     }
   }
@@ -778,6 +818,7 @@ export class AudioEngine {
       ranger: { f0: [180, 215], f1: [120, 150], dur: [0.13, 0.19], type: 'square', noise: 0.55, nHz: 950, peak: 0.26 },
     })[classId] || { f0: [150, 190], f1: [100, 130], dur: [0.2, 0.27], type: 'triangle', noise: 0.55, nHz: 820, peak: 0.28 };
     const t = this.ctx.currentTime;
+    const out = this._trimOut(['knight', 'mage', 'ranger'].includes(classId) ? 'hurt_' + classId : 'hurt_default');
     const rnd = (a) => a[0] + Math.random() * (a[1] - a[0]);
     const dur = rnd(cfg.dur), f0 = rnd(cfg.f0), f1 = rnd(cfg.f1), peak = cfg.peak * vol;
     // voiced tone with a downward pitch fall
@@ -789,7 +830,7 @@ export class AudioEngine {
     og.gain.setValueAtTime(0.0001, t);
     og.gain.exponentialRampToValueAtTime(peak, t + 0.02);
     og.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    osc.connect(lp); lp.connect(og); og.connect(this.sfxGain);
+    osc.connect(lp); lp.connect(og); og.connect(out);
     osc.start(t); osc.stop(t + dur + 0.05);
     // breath/exhale noise band on top
     const nbuf = this.ctx.createBuffer(1, Math.ceil((dur + 0.05) * this.ctx.sampleRate), this.ctx.sampleRate);
@@ -801,7 +842,7 @@ export class AudioEngine {
     ng.gain.setValueAtTime(0.0001, t);
     ng.gain.exponentialRampToValueAtTime(peak * cfg.noise, t + 0.015);
     ng.gain.exponentialRampToValueAtTime(0.0001, t + dur * 0.85);
-    nb.connect(bp); bp.connect(ng); ng.connect(this.sfxGain);
+    nb.connect(bp); bp.connect(ng); ng.connect(out);
     nb.start(t); nb.stop(t + dur + 0.05);
     return classId;
   }
@@ -824,7 +865,7 @@ export class AudioEngine {
     const lfo = this.ctx.createOscillator(); lfo.type = 'sine'; lfo.frequency.value = 3.5 + Math.random();
     const lfoGain = this.ctx.createGain(); lfoGain.gain.value = peak * 0.35;
     lfo.connect(lfoGain); lfoGain.connect(g.gain);
-    osc.connect(g); g.connect(this.sfxGain);
+    osc.connect(g); g.connect(this._trimOut('ghost_moan'));
     osc.start(t); lfo.start(t);
     osc.stop(t + dur + 0.1); lfo.stop(t + dur + 0.1);
   }
@@ -847,7 +888,7 @@ export class AudioEngine {
     g.gain.setValueAtTime(0.0001, t);
     g.gain.exponentialRampToValueAtTime(peak, t + dur * 0.45);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    src.connect(filt); filt.connect(g); g.connect(this.sfxGain);
+    src.connect(filt); filt.connect(g); g.connect(this._trimOut('ghost_wail'));
     src.start(t, Math.random() * 1.5);
     src.stop(t + dur + 0.1);
   }
@@ -869,7 +910,7 @@ export class AudioEngine {
     g.gain.setValueAtTime(0.0001, t);
     g.gain.exponentialRampToValueAtTime(peak, t + 0.35);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    osc.connect(g); g.connect(this.sfxGain);
+    osc.connect(g); g.connect(this._trimOut('ghost_keen'));
     osc.start(t); vib.start(t);
     osc.stop(t + dur + 0.1); vib.stop(t + dur + 0.1);
   }
@@ -881,6 +922,7 @@ export class AudioEngine {
     const clinks = 4 + Math.floor(Math.random() * 4);
     const dur = 1.6 + Math.random() * 0.6;
     const peak = 0.045 * vol;
+    const out = this._trimOut('ghost_rattle');
     for (let i = 0; i < clinks; i++) {
       const tt = t + Math.random() * dur;
       const src = this.ctx.createBufferSource(); src.buffer = this._noise();
@@ -889,7 +931,7 @@ export class AudioEngine {
       g.gain.setValueAtTime(0.0001, tt);
       g.gain.exponentialRampToValueAtTime(peak * (0.6 + Math.random() * 0.4), tt + 0.02);
       g.gain.exponentialRampToValueAtTime(0.0001, tt + 0.12);
-      src.connect(f); f.connect(g); g.connect(this.sfxGain);
+      src.connect(f); f.connect(g); g.connect(out);
       src.start(tt, Math.random() * 2, 0.14);
     }
   }
@@ -963,6 +1005,7 @@ export class AudioEngine {
     const P = AMBIENCE[profile];
     if (!P) return;
     const t = this.ctx.currentTime;
+    this.ambGain.gain.setTargetAtTime(0.9 * dbToGain(AMB_TRIM_DB[profile] ?? 0), t, 0.4);
     const src = this.ctx.createBufferSource();
     src.buffer = this._noise();
     src.loop = true;
@@ -1132,7 +1175,7 @@ export class AudioEngine {
     g.gain.exponentialRampToValueAtTime(0.0001, t + 1.15);
     osc.connect(f1); osc.connect(f2); f2.connect(f2g);
     f1.connect(lp); f2g.connect(lp);
-    lp.connect(g); bg.connect(g); g.connect(this.sfxGain);
+    lp.connect(g); bg.connect(g); g.connect(this._trimOut('rooster'));
     osc.start(t); vib.start(t); breath.start(t, Math.random());
     osc.stop(t + 1.2); vib.stop(t + 1.2); breath.stop(t + 1.2);
   }
@@ -1153,7 +1196,7 @@ export class AudioEngine {
     // gentle glug wobble
     for (let i = 0; i < 6; i++) g.gain.linearRampToValueAtTime(0.03 + Math.random() * 0.03, t + 0.15 + i * 0.14);
     g.gain.exponentialRampToValueAtTime(0.0001, t + 1.15);
-    src.connect(bp); bp.connect(g); g.connect(this.ambGain);
+    src.connect(bp); bp.connect(g); g.connect(this._trimOut('pour'));
     src.start(t); src.stop(t + 1.2);
   }
 
