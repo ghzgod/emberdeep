@@ -35,6 +35,7 @@ import { Tutorial } from './ui/tutorial.js';
 import { learner } from './ai/learner.js';
 import { roaster } from './ai/roaster.js';
 import { llm } from './ai/llm.js';
+import { Social } from './ai/social.js';
 import { STORIES } from './story.js';
 import { generateTavernInterior, buildTavernInterior, generateTavernUpstairs, buildTavernUpstairsInterior, generateTavernCellar, buildTavernCellarInterior, TAVERN_VOID } from './world/tavern.js';
 import { Wanderer } from './entities/wanderer.js';
@@ -281,6 +282,7 @@ export class Game {
     roaster.batterySaver = this.settings.batterySaver === true;
     this.applyAudioSettings();
     this.particles = new ParticleSystem(this.scene);
+    this.social = new Social(this); // NPC personalities, opinions and bar fights (1038/1039)
     this._glowTex = makeGlowTexture(); // shared additive glow sprite (impact flashes, flames)
     this.projectiles = new ProjectileSystem(this.scene);
     this.loot = new LootSystem(this.scene);
@@ -551,6 +553,7 @@ export class Game {
     if (this._tavernKeep) { disposeDeep(this._tavernKeep.meshes.group); this._tavernKeep = null; }
     this._rosalindMet = false; // fresh character: she'll walk up to you once
     this._npcMem = null; // fresh character: the regulars know nothing yet (884)
+    this.social.reset(); // fresh character: personalities and opinions back to their seeds (1038)
     this.clearedFloors = {}; // fresh character, nothing culled yet
     this.tutorialDone = false; // fresh hero: floor 1 runs the tutorial (TODO 1021)
     this.destroyedWallsSession = {}; // fresh session: every wall whole again
@@ -590,6 +593,7 @@ export class Game {
     this._rosalindMet = !!data.rosalindMet; // persist "she's already approached you once" (828)
     this._usedBanter = Array.isArray(data.usedBanter) ? data.usedBanter : [];
     this._npcMem = data.npcMem && typeof data.npcMem === 'object' ? data.npcMem : null; // per-NPC memory files (884)
+    this.social.load(data.social); // personalities, opinions, last fight (1038)
     this.clearedFloors = data.clearedFloors || {}; // absent on pre-feature saves
     // first-run tutorial (TODO 1021): saves from before it count as done once the hero has any progress
     this.tutorialDone = typeof data.tutorialDone === 'boolean' ? data.tutorialDone : ((this.player.level || 1) > 1 || this.floor > 1);
@@ -1706,6 +1710,7 @@ export class Game {
       'The bard quit. Said the dungeon "hummed in the wrong key". So it\'s just the fire and me.',
     );
     const body = bodies[Math.floor(Math.random() * bodies.length)];
+    this.social.event('player_kind', { npc: 'magda' }); // 1038
     const memory = this.vendorMemory['Magda the Barkeep'] || {};
     const line = roaster.composeVendorLine('barkeep', { playerName: n, memory, body });
     if (!memory.met) { this.vendorMemory['Magda the Barkeep'] = { met: true }; this.requestSave(); }
@@ -1745,6 +1750,7 @@ export class Game {
     if (!seat) return;
     const b = this.dungeonMeshes.barkeepPos;
     this._magdaSay(this._pick([`One ${name}, coming up.`, `${name[0].toUpperCase() + name.slice(1)}, good choice.`, `Pouring you a ${name}.`]));
+    this.social.event('player_bought_drink', { npc: 'magda' }); // 1038
     const isWine = /wine|cider/.test(name);
     // build the mug/goblet at Magda's side of the counter
     const mug = new THREE.Group();
@@ -1830,7 +1836,11 @@ export class Game {
       'Christ, another cocky prick. Fuck off.',
     ];
     const rudeLines = this.settings.adult18 ? rudeVulgarLines : rudeCleanLines;
-    const rude = pm.mood === 'rude';
+    // 1038: a gruff regular who has warmed to the hero stops brushing them off,
+    // and a friendly one who has soured on the hero starts to
+    const sid = this.social.idOf(pm);
+    const rude = sid && this.social.fond(sid) ? false : (pm.mood === 'rude' || (sid && this.social.sour(sid)));
+    if (!rude) this.social.event('player_kind', { npc: sid }); // 1038
     const bank = rude ? rudeLines : pm.drunk ? drunkLines : soberLines;
     const line = bank[Math.floor(Math.random() * bank.length)];
     // Voice matches the patron's GENDER (909: a male-looking patron was getting
@@ -2249,6 +2259,8 @@ export class Game {
     // (aff>=6) below it now takes ~6 warm exchanges to win her over.
     pm.affinity = Math.max(-4, Math.min(8, (pm.affinity || 0) + [-2, 0, 1, 1][tier]));
     pm._flirtEx = (pm._flirtEx || 0) + 1; // exchanges so far - gates the payoff
+    if (tier === 0) this.social.event('player_rude', { npc: 'rosalind' }); // 1038: a cold shoulder sours her and word gets round
+    else if (tier >= 2) this.social.event('player_kind', { npc: 'rosalind' });
     // LLM-FIRST (853): the free LLM writes her reaction AND your next options
     // from the running conversation (the player's actual chosen line goes into
     // the history). The thinking pill covers the round-trip; the canned banks
@@ -3078,6 +3090,7 @@ export class Game {
       const memLine = ['magda', 'drunk', 'patron', 'rosalind']
         .filter((k) => mem[k]?.length)
         .map((k) => `${k} is known for: ${mem[k].slice(-4).join('; ')}`).join('. ');
+      const moodLine = this.social.describeAll(); // 1038: personalities + grudges as rules-state
       const playerLine = mem.player.length ? ` They last saw the adventurer: ${mem.player.slice(-2).join('; ')}.` : '';
       // 977: ambient table-talk is the SEATED REGULARS talking to EACH OTHER,
       // not to the barkeep (Magda has her own serve system and stands at the
@@ -3087,7 +3100,7 @@ export class Game {
       const tone = this.settings.adult18
         ? 'Tone: 18+ - the banter may be DARK, crazy, flirty or bawdy (grim war stories, black humor, filthy jokes, profanity fine, mild sexual innuendo OK) but NEVER graphic/explicit, and above all genuinely FUNNY.'
         : 'Tone: clean but genuinely FUNNY - dry wit, absurd gripes, running jokes. Since these three know each other well, lean on PG relational quips when ribbing one another - things like "boy, you better stop", "girl, you crazy", "watch it, lad", "settle down, lass" - no profanity.';
-      const sys = `Write ambient background banter for a fantasy tavern, between three SEATED REGULARS who know each other well and are talking to EACH OTHER at their own table - NOT to the barkeep, who is busy across the room and takes no part in this chat. Speakers: "drunk" (Bram, tipsy regular, a man), "patron" (dry-witted regular, a woman), "rosalind" (playful flirt, a woman). They know each other's sex and address one another accordingly (lad, lass, boy, girl, love, dear, mate, etc. as fits the moment) - never by the name "Magda". ${tone}${memLine ? ` Shared memory to build on (weave a callback in when it fits): ${memLine}.` : ''}${playerLine} Reply ONLY JSON: {"turns":[{"who":"<drunk|patron|rosalind>","text":"<one short spoken line, max 16 words, natural pronounceable words only - no Hmm/Mmm/Hmph/Pfft murmur sounds>"}],"learned":[{"who":"<speaker>","fact":"<optional: one SHORT new thing this exchange revealed about them>"}]} with EXACTLY 3 turns by different speakers, all three from drunk/patron/rosalind. Do NOT reuse these earlier openers: ${used || '(none)'}`;
+      const sys = `Write ambient background banter for a fantasy tavern, between three SEATED REGULARS who know each other well and are talking to EACH OTHER at their own table - NOT to the barkeep, who is busy across the room and takes no part in this chat. Speakers: "drunk" (Bram, tipsy regular, a man), "patron" (dry-witted regular, a woman), "rosalind" (playful flirt, a woman). They know each other's sex and address one another accordingly (lad, lass, boy, girl, love, dear, mate, etc. as fits the moment) - never by the name "Magda". ${tone}${memLine ? ` Shared memory to build on (weave a callback in when it fits): ${memLine}.` : ''}${moodLine ? ` Current moods and feelings, let them colour tone, grudges and warmth: ${moodLine}` : ''}${playerLine} Reply ONLY JSON: {"turns":[{"who":"<drunk|patron|rosalind>","text":"<one short spoken line, max 16 words, natural pronounceable words only - no Hmm/Mmm/Hmph/Pfft murmur sounds>"}],"learned":[{"who":"<speaker>","fact":"<optional: one SHORT new thing this exchange revealed about them>"}]} with EXACTLY 3 turns by different speakers, all three from drunk/patron/rosalind. Do NOT reuse these earlier openers: ${used || '(none)'}`;
       // cache:false - ambient banter MUST stay fresh each time (887); the used-
       // openers list in the prompt already varies it, and we never want a
       // cached repeat of a whole exchange.
@@ -3144,7 +3157,7 @@ export class Game {
     if (playerLine) pm._flirtHistory.push({ role: 'user', content: `Adventurer: ${playerLine}` });
     const mem = this._npcMemory();
     const remembers = [...(mem.rosalind || []).slice(-3), ...(mem.player.length ? [`you saw the adventurer ${mem.player.slice(-2).join(' and ')}`] : [])].join('; ');
-    const sys = `You are Rosalind, a tipsy, flirtatious regular at a fantasy tavern, talking with an adventurer${female ? ' (a woman - you are into women)' : ''}. Your mood right now: ${mood} (affinity ${a} on a -4..8 scale).${pm._knowsName ? ` The adventurer told you their name: ${this.playerName()} - greet and use it naturally.` : ' You do NOT know their name yet.'}${remembers ? ` You remember: ${remembers}.` : ''} ${adult ? '18+ MODE IS ON: be crude, vulgar and explicitly sexual with profanity when your mood is warm.' : 'Keep it suggestive and playful but CLEAN - no profanity or explicit content.'} You do NOT jump to bed with someone you just met - escalate naturally over the conversation. Write ONLY natural pronounceable words (text-to-speech reads your line aloud): NO murmur/interjection sounds at all - no "Hmm", "Mmm", "Hmph", "Pfft", "Tsk", "Ugh" - use real words only. Reply with ONLY a JSON object, no prose:\n{"line":"<your ONE short spoken line, max 22 words, in character>","options":[<EXACTLY 4 objects>{"text":"<a short line the ADVENTURER could say back, max 11 words>","warmth":<integer -2..2, how forward/warm it is>${adult ? ',"upstairs":<true ONLY if this option is you being invited to her room and she is smitten>' : ''}}]}\nThe 4 options MUST be varied and fit THIS moment: one cold/dismissive (warmth -2 or -1), one neutral (0), one warm (1), one bold (2).`;
+    const sys = `You are Rosalind, a tipsy, flirtatious regular at a fantasy tavern, talking with an adventurer${female ? ' (a woman - you are into women)' : ''}. Your mood right now: ${mood} (affinity ${a} on a -4..8 scale).${this.social.describe('rosalind') ? ` Your temperament lately: ${this.social.describe('rosalind')}` : ''}${pm._knowsName ? ` The adventurer told you their name: ${this.playerName()} - greet and use it naturally.` : ' You do NOT know their name yet.'}${remembers ? ` You remember: ${remembers}.` : ''} ${adult ? '18+ MODE IS ON: be crude, vulgar and explicitly sexual with profanity when your mood is warm.' : 'Keep it suggestive and playful but CLEAN - no profanity or explicit content.'} You do NOT jump to bed with someone you just met - escalate naturally over the conversation. Write ONLY natural pronounceable words (text-to-speech reads your line aloud): NO murmur/interjection sounds at all - no "Hmm", "Mmm", "Hmph", "Pfft", "Tsk", "Ugh" - use real words only. Reply with ONLY a JSON object, no prose:\n{"line":"<your ONE short spoken line, max 22 words, in character>","options":[<EXACTLY 4 objects>{"text":"<a short line the ADVENTURER could say back, max 11 words>","warmth":<integer -2..2, how forward/warm it is>${adult ? ',"upstairs":<true ONLY if this option is you being invited to her room and she is smitten>' : ''}}]}\nThe 4 options MUST be varied and fit THIS moment: one cold/dismissive (warmth -2 or -1), one neutral (0), one warm (1), one bold (2).`;
     const msgs = [{ role: 'system', content: sys }, ...pm._flirtHistory.slice(-8)];
     const out = await llm.chat(msgs, { timeout: 6000, temperature: 1.05, maxTokens: 240 });
     if (!out) return null;
@@ -3419,6 +3432,7 @@ export class Game {
       setTimeout(() => this.ui.showQuestComplete(b.title, bountyRewardText(b)), 400 + i * 2600);
     });
     this.achAdd('bounties', list.length);
+    this.social.event('bounty_done'); // 1038
   }
 
   boardBounties() {
@@ -6013,6 +6027,7 @@ export class Game {
 
   killEnemy(e) {
     e.dead = true;
+    if (e.isBoss) this.social.event('boss_kill'); // 1038
     if (e.elite || e.isBoss || e.miniboss) this.hitStop(70);
     this.kills++;
     this.floorKills++;
@@ -6426,6 +6441,7 @@ export class Game {
       rosalindMet: !!this._rosalindMet, // she only ever walks up to you ONCE (828)
       usedBanter: (this._usedBanter || []).slice(-30), // the room never repeats itself (781)
       npcMem: this._npcMem || null, // what the regulars know about each other + the player (884)
+      social: this.social.serialize(), // traits + opinion graph (1038)
     });
   }
 
@@ -8083,7 +8099,7 @@ export class Game {
           // No re-interact prompt mid-conversation (878): while her turn is in
           // flight (thinking pill up / choices pending) the pill would offer
           // "Chat up Rosalind" AGAIN over the active conversation.
-          if (this._flirtActive === pm || this.ui._flirtPm === pm || pm._away) continue; // 929a: hidden = not here
+          if (this._flirtActive === pm || this.ui._flirtPm === pm || pm._away || pm._brawling) continue; // 929a: hidden = not here
           // 917a: reach 2.2u (was 1.8) so chatting works when you're simply NEXT
           // to a seated/standing NPC at a table, not only on an exact spot.
           if (near(pm.x, pm.z, 2.2)) {
@@ -8138,6 +8154,7 @@ export class Game {
     // so "Talk to Old Fenwick" never floats over someone mid-sentence; the
     // next poll after the speech finishes brings it straight back. Portals,
     // stairs and doors are unaffected.
+    { const fc = this.social.fightCandidate(); if (fc) candidate = fc; } // 1039: 'Break it up' while the regulars brawl
     if (candidate?.talk && this.npcSpeechActive()) candidate = null;
 
     // 932: if the player tapped away to dismiss this exact prompt, keep it
@@ -8166,7 +8183,7 @@ export class Game {
       // patron/Magda/Sit option that this rebuild reproduces, so pre-adding it
       // would duplicate one patron under two labels.
       const nearPatrons = (this.dungeonMeshes.patronMeshes || []).filter((pm) =>
-        !(this._flirtActive === pm || this.ui._flirtPm === pm || talkBlocked || pm._away)
+        !(this._flirtActive === pm || this.ui._flirtPm === pm || talkBlocked || pm._away || pm._brawling)
         && Math.hypot(pm.x - px, pm.z - pz) <= 3.0);
       const anonTotal = nearPatrons.filter((pm) => !pm.flirty && !pm.name && !pm.drunk).length;
       let anonN = 0;
@@ -8263,6 +8280,7 @@ export class Game {
     if (this._cellarDescendScene) this._updateCellarDescendScene(dt); // 971: walk down INTO the cellar
     if (this._cellarAscendScene) this._updateCellarAscendScene(dt); // 971: walk back UP from the cellar
     if (this._slideMug) this._updateSlideMug(dt); // 957: Magda's drink sliding down the counter
+    this.social.update(dt); // 1038/1039: opinion decay, feud rolls, bar fights
 
     // Follow-upstairs walk (873): once upstairs, Rosalind LEADS the hero down
     // the hall to her room on foot (walk anim + footsteps for both), then the
@@ -8468,6 +8486,7 @@ export class Game {
             pm.affinity = Math.min(8, (pm.affinity || 0) + 1); // a drink warms her up
             pm._hadDrink = true;                               // choices change (847)
             this._npcWitness('bought Rosalind a drink at the bar');
+            this.social.event('player_bought_drink', { npc: 'rosalind' }); // 1038
             this.ui.floaters?.spawn(p.pos, '🍺 You buy Rosalind a drink', 'crit');
           });
           // 4) NOW you clink - the mugs are raised to meet and toast (only after serving)
@@ -8647,7 +8666,7 @@ export class Game {
         this._convoGap -= dt;
         if (this._convoGap <= 0 && !this.npcSpeechActive()) {
           const turn = this._tavernConvo[this._convoIdx++];
-          if (!turn) { this._tavernConvo = null; this._convoT = 25 + Math.random() * 25; }
+          if (!turn) { this.social.banterEnd(); this._tavernConvo = null; this._convoT = 25 + Math.random() * 25; }
           else {
             // Social memory (Obsidian 787): the regulars NOTICE repeats. If this
             // exact line was said within the last 5 minutes, another participant
@@ -8732,6 +8751,7 @@ export class Game {
               // other people in the exchange - so regulars who chat happily
               // drift toward pet-names, while repeat-callouts (above) sour them.
               if (!turn._callout) {
+                this.social.banterTurn(turn.who, turn.text);
                 this._npcRel = this._npcRel || {};
                 for (const w of new Set(this._tavernConvo.map((t) => t.who))) {
                   if (w === turn.who) continue;
@@ -8844,9 +8864,9 @@ export class Game {
             this._llmConvoPool = this._llmConvoPool || [];
             if (this._llmConvoPool.length < 2) this._fetchFreshConvo();
             const plans = this._tavernConvoPlans;
-            const raw = this._llmConvoPool.length
+            const raw = this.social.tonedConvo(pair) || (this._llmConvoPool.length
               ? this._llmConvoPool.shift()
-              : (plans?.length ? plans[(this._tavernPlanIdx++) % plans.length] : roaster.composeTavernConvo());
+              : (plans?.length ? plans[(this._tavernPlanIdx++) % plans.length] : roaster.composeTavernConvo()));
             // remap onto the near pair, alternating (turn 0 -> A, 1 -> B, 2 -> A)
             this._tavernConvo = (raw || []).map((t, i) => ({ ...t, who: pair[i % 2] }));
             this._convoIdx = 0;

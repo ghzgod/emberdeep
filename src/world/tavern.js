@@ -1310,7 +1310,7 @@ export function buildTavernInterior() {
       // 735, matching the vendor rule from 726): patronChat stamps
       // pmEntry.talkUntil; outside that window they keep facing their table
       // - no proximity eye-tracking, no stool-swivel stalking.
-      const seatYaw = patron.rotation.y;
+      pmEntry.seatYaw = patron.rotation.y; // read live so a regular who changes seats keeps facing the new table (1039)
       // Track the patron's world position so a scripted walk (Rosalind's approach
       // 828 / the buy-a-drink beat 822) plays the WALK blend instead of gliding.
       const _prevWp = new THREE.Vector3(), _curWp = new THREE.Vector3();
@@ -1345,7 +1345,7 @@ export function buildTavernInterior() {
             ? Math.atan2(hero.x - patron.position.x, hero.z - patron.position.z)
             : lookTo
               ? Math.atan2(lookTo.x - patron.position.x, lookTo.z - patron.position.z)
-              : seatYaw;
+              : pmEntry.seatYaw;
           patron.rotation.y += wrapAngle(targetYaw - patron.rotation.y) * Math.min(1, dt * 4);
         },
       };

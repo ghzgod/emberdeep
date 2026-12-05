@@ -222,6 +222,28 @@ export function normalizeForSpeech(text) {
   return t;
 }
 
+// 1038: tone-matched canned exchanges (three turns each), used by toneConvo.
+const SNIPE_CONVOS = [
+  ['Still nursing that same mug? Pathetic.', 'Better than nursing that sour face of yours.', 'Keep talking. See where it gets you.'],
+  ['You have told that story for a year and it still is not funny.', 'At least mine has an ending. Yours is just noise.', 'Noise is all you have ever been good for.'],
+  ['Do you ever stop complaining?', 'Do you ever stop breathing down my neck?', 'Only when you stop being so insufferable.'],
+  ['Your boots are on my side of the table.', 'Then move your side. Not my fault you are cramped.', 'Say that again. Slower this time.'],
+  ['Everyone heard what you said about me.', 'Good. Saved me repeating it.', 'One day that mouth will cost you a tooth.'],
+  ['Look who thinks they are important tonight.', 'Look who cannot hold a conversation without sneering.', 'I would sneer less if you said anything worth hearing.'],
+  ['I am not sitting near you tonight.', 'Suits me. The room smells better already.', 'Mind the door on your way out, then.'],
+  ['You owe me for last week and we both know it.', 'I owe you nothing but a closed door.', 'Then the door can pay me, because you will not.'],
+];
+const FRIENDLY_CONVOS = [
+  ['There you are. I saved you the good seat.', 'You are a gem. First round is mine.', 'Make it two, and we will call it even.'],
+  ['That story of yours gets better every time.', 'It gets longer every time, you mean. Thank you.', 'Never change. Truly.'],
+  ['Good to see a friendly face tonight.', 'Same here. Pull up closer, it is warmer.', 'Aye, this is the best spot in the house.'],
+  ['You were right about the weather, as usual.', 'I am always right. It is a burden.', 'A burden I am glad to share a table with.'],
+  ['Cheers. To the company, and the ale.', 'To both. And to tomorrow\'s headache.', 'Well said. Drink up.'],
+  ['Thanks for yesterday. I owe you one.', 'Nonsense, that is what friends are for.', 'Then the next drink is on me, no argument.'],
+  ['You always know how to cheer a room.', 'Only because you laugh at my jokes.', 'They are better than you think. Honest.'],
+  ['I missed this. Just the three of us and the fire.', 'Best part of the day, if I am honest.', 'Then let us not waste it. Another round?'],
+];
+
 export class Roaster {
   constructor() {
     this.enabled = true;
@@ -554,6 +576,16 @@ export class Roaster {
     const idx = this._convoOrder.shift();
     const convo = C[idx];
     return convo.map(([who, variants]) => ({ who, text: variants[Math.floor(Math.random() * variants.length)] }));
+  }
+
+  // 1038: mood-matched canned banter. When two regulars have soured on each
+  // other the exchange snipes; when they are close it warms up. Generic, so it
+  // fits any pair (the caller remaps the speakers onto the near pair).
+  toneConvo(kind) {
+    const bank = kind === 'snipe' ? SNIPE_CONVOS : FRIENDLY_CONVOS;
+    const key = kind === 'snipe' ? '_snipeOrder' : '_friendOrder';
+    if (!this[key] || !this[key].length) this[key] = bank.map((_, i) => i).sort(() => Math.random() - 0.5);
+    return bank[this[key].shift()].map((text) => ({ who: 'drunk', text }));
   }
 
   // Pick and PRE-SYNTHESIZE this visit's ambient exchanges (Obsidian 736):
