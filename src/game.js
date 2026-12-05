@@ -14,7 +14,7 @@ import { CLASSES, buildHeroMesh } from './entities/classes.js';
 import { ProjectileSystem } from './entities/projectiles.js';
 import { LootSystem, generateGear, rollRarity, sellValue, gambleItem, dropLegendary, RARITIES, newItemId, WEAPON_ELEMENTS } from './entities/loot.js';
 
-// Alchemist buff elixirs — consumables drunk from the inventory that grant a
+// Alchemist buff elixirs: consumables drunk from the inventory that grant a
 // temporary boon via the existing buff system (damageMult / damageTakenMult).
 const ELIXIRS = [
   { key: 'might',  icon: '⚗️', name: 'Elixir of Might',   rarity: 'rare', buff: { id: 'elixir-might', duration: 45, damageMult: 1.3 },      label: '+30% damage for 45s' },
@@ -32,11 +32,64 @@ import { STORIES } from './story.js';
 import { generateTavernInterior, buildTavernInterior, generateTavernUpstairs, buildTavernUpstairsInterior, generateTavernCellar, buildTavernCellarInterior } from './world/tavern.js';
 import { Wanderer } from './entities/wanderer.js';
 import { perfHud } from './core/perfHud.js';
-import { TouchControls } from './core/touch.js';
+import { TouchControls, isTouchDevice } from './core/touch.js';
 
 // Five acts × ten floors; the Dungeon Lord waits on floor 50. Beyond lies the endless abyss.
 const MAX_FLOOR = 50;
 const ROMAN = [null, 'I', 'II', 'III', 'IV', 'V'];
+
+// Gear glow without a PointLight: adding/removing a light changes the scene
+// light count and makes three.js recompile every lit shader (an equip hitch).
+// One soft radial texture + one additive SpriteMaterial per color, shared and
+// flagged userData.shared so disposeDeep never frees them.
+let _gearGlowTex = null;
+const _gearGlowMats = new Map();
+function makeGearGlow(color, size) {
+  if (!_gearGlowTex) { _gearGlowTex = makeGlowTexture(); _gearGlowTex.userData.shared = true; }
+  color = new THREE.Color(color).getHex();
+  let m = _gearGlowMats.get(color);
+  if (!m) {
+    m = new THREE.SpriteMaterial({ map: _gearGlowTex, color, transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+    m.userData.shared = true;
+    _gearGlowMats.set(color, m);
+  }
+  const s = new THREE.Sprite(m);
+  s.scale.setScalar(size);
+  s.userData.shared = true; // sprite geometry is three's own shared quad
+  return s;
+}
+
+// Frame-loop constant: states that skip world updates (was an array literal
+// .includes() every frame).
+const LOADOUT_SLOTS = ['weapon', 'helmet', 'chest', 'legs', 'hands', 'trinket', 'offhand'];
+const PAUSE_STATES = new Set(['dead', 'victory', 'inventory', 'paused', 'shop', 'quest', 'skills', 'story', 'notices', 'chatlog']);
+
+// Free GPU resources under root: geometry, material(s), every texture on each
+// material, InstancedMesh buffers. Anything flagged userData.shared === true
+// (cached/pooled assets) and anything already freed in this pass is skipped.
+function disposeDeep(root) {
+  if (!root) return;
+  const seen = new Set();
+  const free = (r) => {
+    if (!r || r.userData?.shared === true || seen.has(r.uuid)) return;
+    seen.add(r.uuid);
+    r.dispose();
+  };
+  root.traverse((o) => {
+    if (o.isInstancedMesh && o.userData?.shared !== true && !seen.has(o.uuid)) { seen.add(o.uuid); o.dispose(); }
+    // Each enemy clone owns its Skeleton, and each Skeleton owns a bone
+    // DataTexture that nothing else frees (three rebuilds it if ever drawn again).
+    if (o.isSkinnedMesh && o.skeleton && !seen.has(o.skeleton.uuid)) { seen.add(o.skeleton.uuid); o.skeleton.dispose(); }
+    if (!(o.isMesh || o.isSprite || o.isPoints || o.isLine)) return;
+    if (o.geometry) free(o.geometry);
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    for (const m of mats) {
+      if (!m || m.userData?.shared === true) continue;
+      for (const k in m) { const v = m[k]; if (v && v.isTexture) free(v); }
+      free(m);
+    }
+  });
+}
 
 
 export class Game {
@@ -341,16 +394,16 @@ export class Game {
     }, { capture: true });
 
     this.ui.setLoadingProgress(0.05, 'Waking heroes…');
-    const { preloadHeroModels } = await import('./entities/heroModel.js');
-    await preloadHeroModels((f) => this.ui.setLoadingProgress(0.05 + f * 0.35, 'Waking heroes…'));
-
-    this.ui.setLoadingProgress(0.4, 'Summoning sounds…');
+    // Hero models and sounds load in parallel; the title waits on both only.
+    let _heroF = 0, _audF = 0;
+    const _bootBar = () => this.ui.setLoadingProgress(0.05 + _heroF * 0.35 + _audF * 0.3, 'Waking heroes…');
     try {
       audio.init();
     } catch { /* will init on first gesture */ }
-    if (audio.ctx) {
-      await audio.loadAll((f) => this.ui.setLoadingProgress(0.4 + f * 0.3, 'Summoning sounds…'));
-    }
+    await Promise.all([
+      import('./entities/heroModel.js').then(({ preloadHeroModels }) => preloadHeroModels((f) => { _heroF = f; _bootBar(); })),
+      audio.ctx ? audio.loadAll((f) => { _audF = f; _bootBar(); }) : Promise.resolve(),
+    ]);
     // Enemy movement-learning net loads in the background (non-blocking).
     // Battery saver skips TensorFlow.js entirely; enemies fall back to base AI.
     if (!this.settings.batterySaver) learner.init();
@@ -361,12 +414,12 @@ export class Game {
     // background (lines stay subtitle-only until it's ready). Cached on repeat
     // visits, so this is near-instant after the first load.
     // If a backend was pinned on a prior visit the model is already in the
-    // browser cache, so this is a fast local LOAD, not a fresh download — say so
+    // browser cache, so this is a fast local LOAD, not a fresh download, so say so
     // instead of alarming the player with "Downloading" on every refresh.
     // Battery saver never touches Kokoro: no download, no main-thread inference,
     // so the dungeon TTS freeze cannot happen. Characters speak via the built-in
     // speechSynthesis path in roaster.js instead.
-    try {
+    void (async () => { try {
       if (this.settings.batterySaver) throw new Error('battery-saver');
       const { neuralVoice } = await import('./ai/neuralVoice.js');
       // On phones the heavy model is skipped to avoid an out-of-memory crash,
@@ -388,8 +441,9 @@ export class Game {
           this.ui.setLoadingProgress(1, 'Ready');
         }
       };
-      await Promise.race([neuralVoice.load(), new Promise((res) => setTimeout(res, 30000))]);
-    } catch { /* voices are optional — never block boot on them */ }
+      await neuralVoice.load();
+    } catch { /* voices are optional, never block boot on them */ }
+    })(); // not awaited: title shows once heroes + sounds are ready
 
     this.ui.setLoadingProgress(1, 'Ready');
     this.state = 'title';
@@ -437,7 +491,7 @@ export class Game {
     this.elitesKilled = 0;
     this.storySeen = [];
     this.vendorMemory = {}; // per-vendor { met, lastItem } for greeting-first dialogue
-    if (this._tavernKeep) { this._tavernKeep.meshes.group.traverse((o) => o.geometry?.dispose?.()); this._tavernKeep = null; }
+    if (this._tavernKeep) { disposeDeep(this._tavernKeep.meshes.group); this._tavernKeep = null; }
     this._rosalindMet = false; // fresh character: she'll walk up to you once
     this._npcMem = null; // fresh character: the regulars know nothing yet (884)
     this.clearedFloors = {}; // fresh character, nothing culled yet
@@ -492,7 +546,7 @@ export class Game {
     }
   }
 
-  // Everyone starts in their OWN town — guests included. A guest only joins
+  // Everyone starts in their OWN town, guests included. A guest only joins
   // the host's world by stepping through the dungeon portal.
   // Tracks whether the player is in an actual game session (vs the title/menu)
   // so the update toast (main.js, Obsidian 779) only auto-resumes into the
@@ -514,7 +568,7 @@ export class Game {
     return (localStorage.getItem('emberdeep-name-v1') || 'Hero').slice(0, 14);
   }
 
-  // 0 = dungeon, 1 = town square, 2 = tavern — heroes see zone-mates only
+  // 0 = dungeon, 1 = town square, 2 = tavern; heroes see zone-mates only
   myZone() {
     return this.inTavern ? 2 : this.inTown ? 1 : 0;
   }
@@ -634,13 +688,13 @@ export class Game {
     this.player.anim?.revive?.();
     this.player.mesh.rotation.x = 0;
     this.player.mesh.rotation.z = 0;
-    // In multiplayer, respawning is a LOCAL trip to town — it must not reset the
+    // In multiplayer, respawning is a LOCAL trip to town, and it must not reset the
     // shared dungeon or yank other players out of it. localTown keeps the zone
     // change to this client only.
     if (net.active) this.localTown = true;
     this.loadTown();
     // Respawn facing north (−Z) with the camera settled directly behind the
-    // hero — otherwise we keep whatever orbit/facing we died with and spawn
+    // hero, otherwise we keep whatever orbit/facing we died with and spawn
     // looking backwards.
     this.player.aimAngle = -Math.PI / 2;
     this.player.visualAngle = -Math.PI / 2;
@@ -686,26 +740,24 @@ export class Game {
   teardownFloor() {
     this.safeZone = null;
     audio.stopFireCrackle(); // hearth loop is tavern-only (717); no-op elsewhere
-    if (this._tavernOutside) { this.scene.remove(this._tavernOutside); this._tavernOutside = null; this._cullTavernOutside = null; } // 852 surround
+    if (this._tavernOutside) { this.scene.remove(this._tavernOutside); disposeDeep(this._tavernOutside); this._tavernOutside = null; this._cullTavernOutside = null; } // 852 surround
     if (this.dungeonMeshes) {
       this.scene.remove(this.dungeonMeshes.group);
-      this.dungeonMeshes.group.traverse((o) => {
-        if (o.geometry) o.geometry.dispose();
-      });
+      disposeDeep(this.dungeonMeshes.group);
       this.dungeonMeshes = null;
     }
-    for (const e of this.enemies) { e.mesh.userData.detached = true; this.scene.remove(e.mesh); }
+    for (const e of this.enemies) { e.mesh.userData.detached = true; this.scene.remove(e.mesh); disposeDeep(e.mesh); }
     this.enemies = [];
-    if (this.deathMarkers) { for (const d of this.deathMarkers) this.scene.remove(d.mesh); this.deathMarkers = []; }
+    if (this.deathMarkers) { for (const d of this.deathMarkers) { this.scene.remove(d.mesh); disposeDeep(d.mesh); } this.deathMarkers = []; }
     if (this.wallMarks) { for (const d of this.wallMarks) this.disposeMarkEntry(d); this.wallMarks = []; }
     // flash sprites are a persistent pool (753): remove them from the scene
     // on teardown and drop the pool so the next floor rebuilds it fresh
     if (this._flashPool) { for (const s of this._flashPool) this.scene.remove(s); this._flashPool = null; }
     if (this.impactFlashes) this.impactFlashes = [];
-    if (this.boss) { this.scene.remove(this.boss.mesh); this.boss = null; }
-    for (const z of this.zones) if (z.mesh) this.scene.remove(z.mesh);
+    if (this.boss) { this.scene.remove(this.boss.mesh); disposeDeep(this.boss.mesh); this.boss = null; }
+    for (const z of this.zones) if (z.mesh) { this.scene.remove(z.mesh); disposeDeep(z.mesh); }
     this.zones = [];
-    for (const t of this.traps) this.scene.remove(t.mesh);
+    for (const t of this.traps) { this.scene.remove(t.mesh); disposeDeep(t.mesh); }
     this.traps = [];
     this.projectiles.clear();
     this.loot.clear();
@@ -724,7 +776,7 @@ export class Game {
   // exactly - nobody teleports back to their seat, the banter doesn't reset.
   _stashTavern() {
     if (!this.inTavern || this.inUpstairs || !this.dungeonMeshes || !this.dungeonMeshes.patronMeshes?.length) return;
-    if (this._tavernKeep) this._tavernKeep.meshes.group.traverse((o) => o.geometry?.dispose?.());
+    if (this._tavernKeep) disposeDeep(this._tavernKeep.meshes.group);
     this.scene.remove(this.dungeonMeshes.group);
     this._tavernKeep = {
       dungeon: this.dungeon, meshes: this.dungeonMeshes, at: performance.now(),
@@ -740,7 +792,7 @@ export class Game {
     const resume = keep && performance.now() - keep.at < 60000;
     if (keep && !resume) {
       // expired: free the old room's geometry before rebuilding fresh
-      keep.meshes.group.traverse((o) => o.geometry?.dispose?.());
+      disposeDeep(keep.meshes.group);
       this._tavernKeep = null;
     }
     this._stashTavern(); // (coming DOWN from upstairs never stashes - guard above)
@@ -785,7 +837,7 @@ export class Game {
           const rp = (this.dungeonMeshes?.patronMeshes || []).find((p) => p.flirty);
           if (rp) { rp._away = false; if (rp.mesh) rp.mesh.visible = true; }
           this._rosalindUpstairs = false;
-          this.ui.floaters?.spawn({ x: rp?.x ?? 25, y: 1.6, z: rp?.z ?? 10 }, '🚪 Rosalind comes back down', 'crit');
+          this.ui.floaters?.spawn({ x: rp?.x ?? 25, y: 1.6, z: rp?.z ?? 10 }, 'Rosalind comes back down', 'crit');
         }, 75000 + Math.random() * 45000); // 75-120s later she's back at the bar
       }
     }
@@ -1005,7 +1057,7 @@ export class Game {
     const theme = themeForFloor(1);
     this.setupTorchLights({ ...theme, accent: 0xffb877 });
     this.ui.minimap.setDungeon(this.dungeon);
-    this.ui.showFloorBanner('THE SLEEPING GOLEM', 'Upstairs — guest rooms', true);
+    this.ui.showFloorBanner('THE SLEEPING GOLEM', 'Upstairs, guest rooms', true);
     audio.stopMusic(); // procedural lute (880) carries the upstairs too
     audio.startAmbience('tavern');
     // no ambient table-talk up here (no patrons) - keep the shared driver a no-op
@@ -4002,7 +4054,7 @@ export class Game {
     mesh.userData.gearSig = sig;
     // Remove via the ACTUAL parent: since Obsidian 725 the gear group rides a
     // body bone (anchorToBodyBone below), so mesh.remove() would miss it.
-    if (mesh.userData.gearVisual) { mesh.userData.gearVisual.parent?.remove(mesh.userData.gearVisual); mesh.userData.gearVisual = null; }
+    if (mesh.userData.gearVisual) { const old = mesh.userData.gearVisual; old.parent?.remove(old); disposeDeep(old); mesh.userData.gearVisual = null; }
     // The rogue's hood is its default headgear (split off from the head mesh so
     // it can toggle). A helmet covers the same crown, so hide the hood when one
     // is equipped and show it again when it comes off - but ONLY for classes
@@ -4458,7 +4510,7 @@ export class Game {
     if (equipped.trinket) {
       const it = equipped.trinket, m = mat(it.rarity);
       const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.07), m); gem.position.set(0, 1.14, 0.26); grp.add(gem);
-      if (it.rarity === 'legendary' || it.rarity === 'epic') { const glow = new THREE.PointLight(RARITIES[it.rarity].color, 3, 2, 2); glow.position.set(0, 1.14, 0.3); grp.add(glow); }
+      if (it.rarity === 'legendary' || it.rarity === 'epic') { m.emissiveIntensity += 0.35; const glow = makeGearGlow(RARITIES[it.rarity].color, 0.55); glow.position.set(0, 1.14, 0.3); grp.add(glow); }
     }
     // Offhand: the knight shows whichever baked shield variant was picked
     // above (activeShieldName) and just rarity-tints THAT real mesh; a mage
@@ -4520,7 +4572,8 @@ export class Game {
       prop.position.set(OFFHAND_POS.x, OFFHAND_POS.y, OFFHAND_POS.z);
       grp.add(prop);
       if (oh.rarity === 'legendary' || oh.rarity === 'epic') {
-        const glow = new THREE.PointLight(RARITIES[oh.rarity].color, 2.4, 1.6, 2);
+        m.emissiveIntensity += 0.3;
+        const glow = makeGearGlow(RARITIES[oh.rarity].color, 0.5);
         glow.position.copy(prop.position);
         grp.add(glow);
         const motes = new THREE.Group();
@@ -4619,7 +4672,7 @@ export class Game {
       }
       grp.add(motes);
       grp.userData.weaponMotes = motes;
-      const glow = new THREE.PointLight(element.color, 1.6, 1.2, 2);
+      const glow = makeGearGlow(element.color, 0.4);
       glow.position.set(WEAPON_POS.x, WEAPON_POS.y, WEAPON_POS.z);
       grp.add(glow);
     }
@@ -4635,10 +4688,35 @@ export class Game {
     mesh.userData.gearSway = sway;
   }
 
+  // True (and records the new state on the mesh) when the equipped loadout's
+  // per-slot item reference/rarity or the class differs from last seen.
+  _loadoutChanged(mesh, eq, classId) {
+    if (!eq) return false;
+    let seen = mesh.userData._ldSeen;
+    if (!seen) { seen = mesh.userData._ldSeen = { cls: undefined, items: new Array(LOADOUT_SLOTS.length).fill(undefined), rar: new Array(LOADOUT_SLOTS.length).fill(undefined) }; }
+    let changed = seen.cls !== classId;
+    for (let i = 0; i < LOADOUT_SLOTS.length; i++) {
+      const it = eq[LOADOUT_SLOTS[i]] || null;
+      const r = it ? it.rarity : null;
+      if (seen.items[i] !== it || seen.rar[i] !== r) { seen.items[i] = it; seen.rar[i] = r; changed = true; }
+    }
+    seen.cls = classId;
+    return changed;
+  }
+
   // Keep the local hero's aura in sync, spin sparkles, and fly the companion.
   animateAuras(dt) {
-    if (this.player?.mesh) { this.setHeroAura(this.player.mesh, this.heroAuraTier()); this.updateHeroGear(this.player.mesh, this.player.equipped, this.player.classId); }
-    for (const [, rp] of this.remotePlayers) if (rp.loadout) this.updateHeroGear(rp.mesh, rp.loadout, rp.cls);
+    // Only re-evaluate aura + gear when the loadout actually changed (item
+    // reference or rarity per slot, or class): an allocation-free compare
+    // instead of building a signature string + Object.values every frame.
+    const pm = this.player?.mesh;
+    if (pm && this._loadoutChanged(pm, this.player.equipped, this.player.classId)) {
+      this.setHeroAura(pm, this.heroAuraTier());
+      this.updateHeroGear(pm, this.player.equipped, this.player.classId);
+    }
+    for (const [, rp] of this.remotePlayers) {
+      if (rp.loadout && rp.mesh && this._loadoutChanged(rp.mesh, rp.loadout, rp.cls)) this.updateHeroGear(rp.mesh, rp.loadout, rp.cls);
+    }
     this._auraT = (this._auraT || 0) + dt;
     const t = this._auraT;
     const anim = (mesh) => {
@@ -4987,18 +5065,20 @@ export class Game {
   }
 
   isWalkable(x, z, radius = 0.3) {
-    for (const [dx, dz] of [[-radius, -radius], [radius, -radius], [-radius, radius], [radius, radius]]) {
-      const t = this.tileAt(x + dx, z + dz);
-      // allowlist: only floor, plank bridges and OPEN doors are walkable —
-      // walls, void, chasms and rubble all block movement
-      if (t === DOOR) {
-        const tx = Math.floor((x + dx) / TILE), ty = Math.floor((z + dz) / TILE);
-        if (!this.openedDoors.has(`${tx},${ty}`)) return false;
-      } else if (t !== FLOOR && t !== BRIDGE) {
-        return false;
-      }
-    }
-    return true;
+    // allowlist: only floor, plank bridges and OPEN doors are walkable;
+    // walls, void, chasms and rubble all block movement. Four corners checked
+    // with no allocation; the door key string is built only for DOOR tiles.
+    return this._cornerWalkable(x - radius, z - radius)
+      && this._cornerWalkable(x + radius, z - radius)
+      && this._cornerWalkable(x - radius, z + radius)
+      && this._cornerWalkable(x + radius, z + radius);
+  }
+
+  _cornerWalkable(cx, cz) {
+    const t = this.tileAt(cx, cz);
+    if (t === FLOOR || t === BRIDGE) return true;
+    if (t === DOOR) return this.openedDoors.has(`${Math.floor(cx / TILE)},${Math.floor(cz / TILE)}`);
+    return false;
   }
 
   hasLineOfSight(a, b) {
@@ -5384,6 +5464,7 @@ export class Game {
     this.goreDeath(e); // blood + guts (or bone/stone/ether) burst + a floor pool (757)
     e.mesh.userData.detached = true; // no-ops any still-in-flight GLB swap (enemyModel.js)
     this.scene.remove(e.mesh);
+    disposeDeep(e.mesh); // shared/cached assets are flagged userData.shared and skipped
 
     this.player.gainXp(e.xp, this);
     // Offhand kill-heal proc: a small heal each kill (see player.js recompute).
@@ -5776,8 +5857,48 @@ export class Game {
 
   applyQuality() {
     const q = this.settings.quality;
-    const ratio = { low: 0.75, medium: 1, high: Math.min(window.devicePixelRatio, 2) }[q] || 1;
+    // MSAA is on, so DPR 2 + MSAA cost 4x the fragments of DPR 1: cap high at 1.5.
+    const ratio = { low: 0.75, medium: 1, high: Math.min(window.devicePixelRatio, 1.5) }[q] || 1;
+    this._baseRatio = ratio; this._curRatio = ratio;
+    this._drN = 0; this._drSlow = 0; this._drWin = 0; this._drClean = 0; this._drPrev = 0;
     this.renderer.setPixelRatio(ratio);
+    // Lite UI effects (no heavy blur/filters) on low quality and touch devices.
+    document.body.classList.toggle('perf-lite', q === 'low' || isTouchDevice());
+  }
+
+  // Dynamic resolution. Called once per accepted frame. Counts frames whose
+  // interval exceeded 20ms in 3s windows (60fps mode only, so the idle 30fps
+  // cap never reads as slow). Over 10% slow: drop the pixel ratio 0.25 (floor
+  // 0.75x base). 10s of clean windows: step back up toward base. A step-down
+  // soon after a step-up doubles the clean time required (hysteresis).
+  _dynRes(now, fastMode) {
+    if (this.state !== 'playing' || !fastMode || document.hidden) { this._drPrev = 0; return; }
+    const prev = this._drPrev; this._drPrev = now;
+    if (!prev) return;
+    const iv = now - prev;
+    if (iv > 250) return; // a stall (tab switch, floor load) is not load
+    if (!this._drWin) this._drWin = now;
+    this._drN++;
+    if (iv > 20) this._drSlow++;
+    if (now - this._drWin < 3000) return;
+    const n = this._drN, frac = n ? this._drSlow / n : 0;
+    this._drN = 0; this._drSlow = 0; this._drWin = now;
+    if (n < 45) return; // too few samples to judge
+    const base = this._baseRatio || 1, cur = this._curRatio || base, floor = base * 0.75;
+    let next = cur;
+    if (frac > 0.1) {
+      this._drClean = 0;
+      if (cur > floor + 1e-3) {
+        next = Math.max(floor, cur - 0.25);
+        if (this._drUpAt && now - this._drUpAt < 20000) this._drUpWait = Math.min(60000, (this._drUpWait || 10000) * 2);
+      }
+    } else if (frac <= 0.03) {
+      this._drClean += 3000;
+      if (cur < base - 1e-3 && this._drClean >= (this._drUpWait || 10000)) {
+        next = Math.min(base, cur + 0.25); this._drClean = 0; this._drUpAt = now;
+      }
+    } else this._drClean = 0;
+    if (next !== cur) { this._curRatio = next; this.renderer.setPixelRatio(next); }
   }
 
   // Derives the vertical FOV so that this.baseFov is held constant along
@@ -5878,6 +5999,7 @@ export class Game {
     this._lastFrameT = this._lastFrameT === undefined ? now : Math.max(this._lastFrameT + minGap, now - minGap);
     const dt = Math.min(0.05, this.clock.getDelta());
     perfHud.begin(now);
+    this._dynRes(now, minGap <= 16);
 
     // Tab backgrounded: browsers keep firing rAF at ~1fps, which would let
     // enemies keep attacking (and could kill/relocate the player) while you're
@@ -5887,7 +6009,7 @@ export class Game {
 
     if (this.state === 'playing') {
       this.updatePlaying(dt);
-    } else if (['dead', 'victory', 'inventory', 'paused', 'shop', 'quest', 'skills', 'story', 'notices', 'chatlog'].includes(this.state)) {
+    } else if (PAUSE_STATES.has(this.state)) {
       // world is frozen; still render + light flicker for life
       this.updateTorches(dt, true);
       // the vendor-facing camera ease keeps moving while the shop is open,
@@ -5955,8 +6077,13 @@ export class Game {
     if (noInput) {
       if (this.inTown) idleEligible = true;
       else {
-        const nearEnemy = this.enemies.some((e) => !e.dead
-          && Math.hypot(e.pos.x - p_.pos.x, e.pos.z - p_.pos.z) < 16);
+        let nearEnemy = false;
+        for (let i = 0; i < this.enemies.length; i++) {
+          const e = this.enemies[i];
+          if (e.dead) continue;
+          const dx = e.pos.x - p_.pos.x, dz = e.pos.z - p_.pos.z;
+          if (dx * dx + dz * dz < 256) { nearEnemy = true; break; }
+        }
         idleEligible = !nearEnemy && !(this.projectiles?.active?.length) && p_.attackAnim <= 0;
       }
     }
@@ -6177,7 +6304,17 @@ export class Game {
     } else {
       for (const e of this.enemies) e.update(dt, this);
     }
-    this.enemies = this.enemies.filter((e) => !e.dead || e.isBoss);
+    {
+      // in-place compaction, only when something actually died
+      const en = this.enemies;
+      let anyDead = false;
+      for (let i = 0; i < en.length; i++) if (en[i].dead && !en[i].isBoss) { anyDead = true; break; }
+      if (anyDead) {
+        let w = 0;
+        for (let i = 0; i < en.length; i++) { const e = en[i]; if (!e.dead || e.isBoss) en[w++] = e; }
+        en.length = w;
+      }
+    }
     this.updateBossMusic();
     this.animateAuras(dt);
     this.projectiles.update(dt, this);
@@ -8150,16 +8287,30 @@ export class Game {
       if (this.torchAssignTimer <= 0) {
         this.torchAssignTimer = 0.3;
         const p = this.player;
-        const sorted = [...torches].sort((a, b) => {
-          const da = (a.x - p.pos.x) ** 2 + (a.z - p.pos.z) ** 2;
-          const db = (b.x - p.pos.x) ** 2 + (b.z - p.pos.z) ** 2;
-          return da - db;
-        });
-        this.torchLights.forEach((l, i) => {
-          const t = sorted[i];
-          if (t) { l.position.set(t.x, t.y, t.z); l._bx = t.x; l._bz = t.z; l.visible = true; }
-          else l.visible = false;
-        });
+        // Partial selection of the N nearest torches (N = pool size) by squared
+        // distance: insertion into a small sorted buffer, no allocation per pass.
+        const lights = this.torchLights, N = lights.length;
+        if (!this._tNearD || this._tNearD.length !== N) { this._tNearD = new Float64Array(N); this._tNearI = new Int32Array(N); }
+        const nd = this._tNearD, ni = this._tNearI;
+        let cnt = 0;
+        const px = p.pos.x, pz = p.pos.z;
+        for (let k = 0; k < torches.length && N > 0; k++) {
+          const t = torches[k];
+          const dx = t.x - px, dz = t.z - pz;
+          const d = dx * dx + dz * dz;
+          if (cnt === N && d >= nd[N - 1]) continue;
+          let j = cnt < N ? cnt++ : N - 1;
+          while (j > 0 && nd[j - 1] > d) { nd[j] = nd[j - 1]; ni[j] = ni[j - 1]; j--; }
+          nd[j] = d; ni[j] = k;
+        }
+        // Lights stay in the scene and visible permanently: toggling visible
+        // changes the light count and forces a shader recompile. Unused ones
+        // just get intensity 0 (set below, every frame).
+        for (let i = 0; i < N; i++) {
+          const l = lights[i];
+          if (i < cnt) { const t = torches[ni[i]]; l.position.set(t.x, t.y, t.z); l._bx = t.x; l._bz = t.z; l._used = true; }
+          else l._used = false;
+        }
       }
     }
     // flicker — layered sines (not a random strobe) for a believable flame.
@@ -8172,23 +8323,29 @@ export class Game {
     // In town the lamp-post lights follow the day/night cycle: full at night,
     // near-off by day. In the dungeon they always burn (nightScale stays 1).
     const nightScale = steadyLamps ? (this._townLampNight ?? 1) : 1;
-    this.torchLights.forEach((l, i) => {
-      l.intensity = steadyLamps ? 14 * nightScale
+    const tl = this.torchLights;
+    for (let i = 0; i < tl.length; i++) {
+      const l = tl[i];
+      const used = l._used !== false; // lights never assigned yet count as used
+      l.intensity = !used ? 0 : steadyLamps ? 14 * nightScale
         : (14 + Math.sin(now * 9 + i * 1.7) * 2.4 + Math.sin(now * 23 + i * 3.1) * 1.4) * nightScale;
       // tiny positional jitter (around the assigned torch base) so shadows shiver
-      if (!steadyLamps && l.visible && l._bx !== undefined) {
+      if (!steadyLamps && used && l._bx !== undefined) {
         l.position.x = l._bx + Math.sin(now * 17 + i) * 0.04;
         l.position.z = l._bz + Math.cos(now * 19 + i * 1.3) * 0.04;
-      } else if (steadyLamps && l.visible && l._bx !== undefined) {
+      } else if (steadyLamps && used && l._bx !== undefined) {
         l.position.x = l._bx; l.position.z = l._bz;
       }
-    });
+    }
     if (steadyLamps) return; // no flame/glow pulse on lamp glass either
     for (let i = 0; i < torches.length; i++) {
       const f = torches[i].flame;
+      const sy = 1 + Math.sin(now * 13 + i) * 0.25;
+      const s = 1 + Math.sin(now * 11 + i * 2.3) * 0.18;
       if (f) {
-        const s = 1 + Math.sin(now * 11 + i * 2.3) * 0.18;
-        f.scale.set(s, 1 + Math.sin(now * 13 + i) * 0.25, s);
+        f.scale.set(s, sy, s);
+      } else if (torches[i].setFlameScale) {
+        torches[i].setFlameScale(s, sy, s);
       }
       // the glow-orb bloom pulses in sync with the flame core so it reads as
       // one living flame instead of two independently animated pieces
