@@ -161,12 +161,14 @@ class LLM {
   // answers plain JSON is read as JSON. Not cached.
   async chatStream(messages, opts = {}) {
     const t0 = Date.now();
+    const f0 = this.fails;
     const out = await this._chatStream(messages, opts);
     if (out || opts.signal?.aborted) return out;
     // Streaming refused or unreadable but quickly (a server that rejects
     // stream:true): one plain non-streaming try with the time left (1032).
     const left = (opts.timeout || DEFAULT_TIMEOUT) - (Date.now() - t0);
     if (left < 2500 || !this.ready) return null;
+    this.fails = f0; // one failed turn counts once toward the breaker, not once per attempt (1032)
     const text = await this.chat(messages, { timeout: left, temperature: opts.temperature, maxTokens: opts.maxTokens, cache: !!opts.cache });
     if (text && !opts.signal?.aborted) opts.onText?.(text);
     return opts.signal?.aborted ? null : text;

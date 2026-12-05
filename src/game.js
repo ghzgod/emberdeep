@@ -2429,7 +2429,8 @@ export class Game {
       const local = tier;
       let mt = scoreToTier(turn.score);
       if (freeCapped && mt > local) mt = local;
-      if (local === 0) mt = 0;
+      // an insult the heuristic caught stays an insult unless the model read it as harmless or warm, then one tier up
+      if (local === 0) mt = turn.score >= 0 ? 1 : 0;
       mt = Math.max(local - 1, Math.min(local + 1, mt)); // one tier either way, never a leap
       if (freeKinds.includes('off-topic') && mt > local) mt = local; // noise stays noise
       if (mt !== local) {
@@ -2489,11 +2490,12 @@ export class Game {
     // The invite requires the player's line to actually BE the forward move
     // (872): an LLM-generated warm option ("My name's...") maps to tier 3 too,
     // and used to trigger "Follow her upstairs" out of nowhere mid-question.
-    const madeForwardMove = /quieter|upstairs|room|somewhere|all night|take me|your place|kiss|tonight|stay with me|spend the night|come home|follow me|bed\b|undress|take you/i.test(playerLabel || '');
-    // 1034: an option the model flagged upstairs:true (or the canned forward
-    // option) invites on its own; plain text still needs a warm tier and words
-    // that actually make the move.
-    const invitedUpstairs = this._upstairsEarned(pm) && (!!upstairs || (tier >= 2 && madeForwardMove));
+    const madeForwardMove = /quieter|upstairs|your room|your place|take me|stay with me|spend the night|come home with|all night/i.test(playerLabel || '');
+    // 1034: an option flagged upstairs:true (button or model flag, or the canned
+    // forward option) invites on its own; only typed text with a warm tier and a
+    // tight forward-move phrase does so otherwise (a model option without the flag
+    // or a "special tonight" line never does).
+    const invitedUpstairs = this._upstairsEarned(pm) && (!!upstairs || (free && tier >= 2 && madeForwardMove));
     if (invitedUpstairs) pm._invitedUpstairs = true;
     // Speak the reply, then reveal the next step ONLY after her bubble shows
     // (Obsidian 848) - end / follow-upstairs / the next choices.
@@ -3345,7 +3347,8 @@ export class Game {
     const onText = (txt) => {
       if (ctl.signal.aborted) return;
       const part = extractPartialLine(txt);
-      if (part) this.ui.floaters?.setThinkingText(part, () => this._abortFlirtStream());
+      // same 180 cap the spoken line gets, so the pill never outgrows what she says
+      if (part) this.ui.floaters?.setThinkingText(part.slice(0, 180), () => this._abortFlirtStream());
     };
     const out = await llm.chatStream(msgs, { onText, signal: ctl.signal, timeout: 8000, temperature: 1.05, maxTokens: 260 });
     if (this._flirtStreamCtl === ctl) this._flirtStreamCtl = null;
@@ -3355,18 +3358,30 @@ export class Game {
       return ctl.drop ? { dropped: true } : null;
     }
     let obj;
-    try { obj = JSON.parse(out.match(/\{[\s\S]*\}/)[0]); } catch { return null; }
-    if (!obj || typeof obj.line !== 'string' || !Array.isArray(obj.options) || !obj.options.length) return null;
+    try { obj = JSON.parse(out.match(/\{[\s\S]*\}/)[0]); } catch { obj = null; }
+    if (!obj || typeof obj.line !== 'string' || !Array.isArray(obj.options) || !obj.options.length) return this._streamTextOnly(pm, out, playerLine);
     const options = obj.options.slice(0, 4).map((o) => ({
       label: String(o.text || o.label || '').slice(0, 90),
       warmth: Math.max(-2, Math.min(2, Math.round(Number(o.warmth) || 0))),
       upstairs: !!o.upstairs,
     })).filter((o) => o.label);
-    if (!options.length) return null;
+    if (!options.length) return this._streamTextOnly(pm, out, playerLine);
     pm._flirtHistory.push({ role: 'assistant', content: `Rosalind: ${obj.line}` });
     if (pm._flirtHistory.length > 16) pm._flirtHistory = pm._flirtHistory.slice(-16);
     const score = Number.isFinite(Number(obj.score)) ? Math.max(-2, Math.min(2, Math.round(Number(obj.score)))) : null;
     return { line: obj.line.slice(0, 180), options, score };
+  }
+
+  // The streamed JSON was unusable (cut off, no options) but her line had already
+  // been shown in the pill (1032): if the line closed cleanly, speak that very line
+  // with the canned options (options:null) so the player hears what they read;
+  // otherwise drop the pill before the canned bank answers.
+  _streamTextOnly(pm, out, playerLine) {
+    const closed = /"line"\s*:\s*"(?:[^"\\]|\\.)*"/.test(out || '');
+    const line = closed ? extractPartialLine(out).trim().slice(0, 180) : '';
+    if (!line) { if (playerLine) pm._flirtHistory.pop(); this.ui.floaters?.hideThinking(); return null; }
+    pm._flirtHistory.push({ role: 'assistant', content: `Rosalind: ${line}` });
+    return { line, options: null, score: null };
   }
 
   // Cancel a streaming flirt reply (Escape, pill click, closing the dialog).
