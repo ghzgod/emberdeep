@@ -1,10 +1,15 @@
-// Keyboard + mouse input, polled by the game loop.
+// Keyboard + mouse + gamepad input, polled by the game loop.
+import { GamepadInput } from './gamepad.js';
+
 export class Input {
   constructor(canvas) {
     this.canvas = canvas;
     this.keys = new Set();
     this.pressed = new Set();      // keys pressed this frame (cleared each frame)
     this.mouse = { x: 0, y: 0, down: false, rightDown: false, clicked: false };
+    // game.js sets `this.input.game = this` so the gamepad can reach camera/player/touch
+    this.game = null;
+    this.gamepad = new GamepadInput(this);
 
     window.addEventListener('keydown', (e) => {
       if (e.repeat) return;
@@ -17,7 +22,7 @@ export class Input {
     // must never leave mouse.down latched - a stuck true here locks the hero's
     // facing toward the aim cursor forever with no input held (mouse.down no
     // longer fires an attack itself - see game.js TODO 684).
-    const clearAll = () => { this.keys.clear(); this.mouse.down = false; this.mouse.rightDown = false; };
+    const clearAll = () => { this.keys.clear(); this.mouse.down = false; this.mouse.rightDown = false; this.gamepad.release(); };
     window.addEventListener('blur', clearAll);
     window.addEventListener('pointercancel', clearAll);
     document.addEventListener('visibilitychange', () => { if (document.hidden) clearAll(); });
@@ -43,5 +48,7 @@ export class Input {
   endFrame() {
     this.pressed.clear();
     this.mouse.clicked = false;
+    // after the clear, so pad presses are visible to the NEXT frame's wasPressed
+    this.gamepad.poll();
   }
 }

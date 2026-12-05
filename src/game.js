@@ -256,6 +256,7 @@ export class Game {
     this.loot = new LootSystem(this.scene);
     this.ui = new UI(this);
     this.touch = new TouchControls(this);
+    this.input.game = this; // the gamepad poll (core/gamepad.js) drives game actions through this
 
     // Movement fail-safe: input.js already clears keys/mouse.down on blur and
     // touch.js already clears its joystick latch on blur, but neither knows
