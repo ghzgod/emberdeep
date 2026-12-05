@@ -1,5 +1,6 @@
 import { learner } from './learner.js';
 import { net } from '../net/net.js';
+import { AUTOMATION_MUTED } from '../core/audio.js';
 import { CLASSES as CLASSES_BY_NAME } from '../entities/classes.js';
 
 // Elite enemies read your playstyle and ROAST you for it, out loud.
@@ -381,7 +382,7 @@ export class Roaster {
       if (voice) u.voice = voice;
       u.pitch = cast.pitch ?? 1;
       u.rate = cast.rate ?? 1;
-      u.volume = this.volume ?? 0.9;
+      u.volume = AUTOMATION_MUTED ? 0 : (this.volume ?? 0.9);
       // Gate the caption on the utterance actually starting to speak. Headless/
       // voiceless browsers (and some system configs) never fire `onstart`; the
       // caller's own timeout fallback (see sayGated) covers that so the line is

@@ -106,6 +106,11 @@ const MUSIC = {
   boss5: 'audio/music_boss5.mp3',
 };
 
+// Browsers driven by test automation (navigator.webdriver) play nothing, so
+// headless test runs stay silent on the machine running them; ?mute does the
+// same by hand.
+export const AUTOMATION_MUTED = typeof navigator !== 'undefined'
+  && (navigator.webdriver || /[?&]mute\b/.test(location.search));
 const AUDIBLE_RANGE = 26; // world units; beyond this SFX are silent
 
 // Per-enemy-type attack voice: every type gets its OWN swing/cast identity
@@ -177,7 +182,7 @@ export class AudioEngine {
 
   applyVolumes() {
     if (!this.ctx) return;
-    this.masterGain.gain.value = this.volumes.master;
+    this.masterGain.gain.value = AUTOMATION_MUTED ? 0 : this.volumes.master;
     this.musicGain.gain.value = this.volumes.music;
     this.sfxGain.gain.value = this.volumes.sfx;
   }

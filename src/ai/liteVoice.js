@@ -16,7 +16,7 @@
 // Everything degrades gracefully: if the model, runtime or phonemizer fails
 // to load, speak() returns false and the caller falls back to Kokoro.
 
-import { audio } from '../core/audio.js';
+import { audio, AUTOMATION_MUTED } from '../core/audio.js';
 import { speechGain } from './speechLevel.js';
 
 const SAMPLE_RATE = 24000; // KittenTTS Nano's native output rate
@@ -102,7 +102,7 @@ class LiteVoice {
   // Returns true if the line played, false if the caller should fall back.
   async speak(text, { voice = 'expr-voice-3-f', speed = 1, volume = 0.9, rate = 1, onStart = null } = {}) {
     try {
-      if (this.status !== 'ready') return false;
+      if (this.status !== 'ready' || AUTOMATION_MUTED) return false;
       const { pcm, sr } = await this._synth(text, voice, speed);
       if (!pcm || !pcm.length) return false;
       // Play on the game's context through the SFX bus so the master and SFX

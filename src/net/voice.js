@@ -8,6 +8,7 @@
 // / answer bookkeeping. Muting still works by toggling the track's `enabled`.
 
 import { selfId } from 'trystero/nostr';
+import { AUTOMATION_MUTED } from '../core/audio.js';
 
 const HANGOVER_MS = 450; // keep transmitting briefly after you stop speaking
 
@@ -70,6 +71,7 @@ export class VoiceChat {
     }
     el.volume = this.outputVolume ?? 0.9;
     el.srcObject = remote;
+    el.muted = AUTOMATION_MUTED;
     el.play().catch(() => {});
   }
 
@@ -154,6 +156,7 @@ export class VoiceChat {
         onState?.('play');
         a.onended = () => { URL.revokeObjectURL(url); onState?.('done'); resolve('done'); };
         a.onerror = () => { URL.revokeObjectURL(url); onState?.('done'); resolve('playfail'); };
+        a.muted = AUTOMATION_MUTED;
         a.play().catch(() => { onState?.('done'); resolve('playfail'); });
       };
       rec.onerror = (e) => reject(e.error || new Error('record failed'));

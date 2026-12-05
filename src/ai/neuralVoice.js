@@ -1,4 +1,4 @@
-import { audio } from '../core/audio.js';
+import { audio, AUTOMATION_MUTED } from '../core/audio.js';
 import { speechGain } from './speechLevel.js';
 
 // Kokoro (Misaki G2P) mispronounces raw game text: it reads emoji/symbols aloud,
@@ -398,7 +398,7 @@ class NeuralVoice {
   async speak(text, { voice = 'af_heart', speed = 1, anchor = null, rate = 1, onStart = null } = {}) {
     // ready === status 'ready' even after an idle release (tts is null then), so
     // gate on the status, not on tts: a released model is reloaded below.
-    if (!this.ready) return false;
+    if (!this.ready || AUTOMATION_MUTED) return false;
     const clean = normalizeForTTS(text);
     if (!clean) return false;
     const key = `${voice}|${speed}|${clean}`;
