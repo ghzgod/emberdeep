@@ -3,7 +3,7 @@ import { CLASSES, buildHeroMesh } from '../entities/classes.js';
 import { SKIN_TONES, GENDERS, HAIR_TONES, EYE_COLORS, FACE_SHAPES, HAIR_STYLES, buildAnimatedHero } from '../entities/heroModel.js';
 import { SKILLS } from '../entities/skills.js';
 import { svgIcon, ICONS, CLASS_ICONS } from './icons.js';
-import { RARITIES, statLabel, sellValue, buyPrice } from '../entities/loot.js';
+import { RARITIES, statLabel, sellValue, buyPrice, itemStatTotals, sanitizeAffixes, validSetId, ITEM_SETS } from '../entities/loot.js';
 import { makeItemIcon } from '../entities/itemIcon.js';
 import { SaveManager } from '../core/save.js';
 import { Floaters } from './floaters.js';
@@ -2512,7 +2512,7 @@ export class UI {
     const name = $('buy-name'); name.textContent = entry.label; name.className = `tt-${rarity}`;
     $('buy-rarity').textContent = item ? `${R.name} ${item.slot}` : (entry.kind === 'elixir' ? `${R.name} elixir` : '');
     let detail = '';
-    if (item) detail = Object.entries(item.stats || {}).map(([k, v]) => `<span class="tt-stat">${statLabel(k, v)}</span>`).join(' · ');
+    if (item) detail = Object.entries(item.stats || {}).map(([k, v]) => `<span class="tt-stat">${statLabel(k, v)}</span>`).join(' · ') + this.affixLines(item) + this.setNote(item);
     else if (entry.kind === 'elixir') detail = `<span class="tt-stat">${entry.elixir.label}</span>`;
     else if (entry.kind === 'potion') detail = 'Restores 45% health';
     else if (entry.kind === 'bag') detail = '+3 inventory slots, forever';
@@ -2697,7 +2697,7 @@ export class UI {
     $('relic-rarity').textContent = `${R.name}${item.consumable ? ' elixir' : ' ' + item.slot}`;
     $('relic-stats').innerHTML = item.consumable
       ? `<span class="tt-stat">${item.effectLabel || ''}</span>`
-      : Object.entries(item.stats || {}).map(([k, v]) => `<span class="tt-stat">${statLabel(k, v)}</span>`).join(' · ');
+      : Object.entries(item.stats || {}).map(([k, v]) => `<span class="tt-stat">${statLabel(k, v)}</span>`).join(' · ') + this.affixLines(item) + this.setNote(item);
     $('relic-card').style.setProperty('--relic-glow', `#${R.color.toString(16).padStart(6, '0')}`);
     $('relic-reveal').classList.remove('hidden');
   }
@@ -3178,6 +3178,32 @@ export class UI {
 
   className(id) { return ({ knight: 'Knight', mage: 'Mage', ranger: 'Ranger' })[id] || id; }
 
+  // Affix lines in the item's rarity colour (stats the base roll doesn't carry).
+  affixLines(item, cls = 'tt-stat') {
+    const col = `var(--r-${RARITIES[item.rarity]?.css || 'common'})`;
+    return sanitizeAffixes(item.affixes).map((a) => `<div class="${cls}" style="color:${col}">${statLabel(a.stat, a.value)}</div>`).join('');
+  }
+
+  // Set block: name, pieces worn "2 of 3", both bonuses (active bright, inactive muted).
+  setNote(item) {
+    const id = validSetId(item);
+    if (!id) return '';
+    const set = ITEM_SETS[id];
+    const eq = this.game.player.equipped;
+    const worn = Object.values(eq).filter((it) => it && validSetId(it) === id).length;
+    const pieces = set.pieces.map((pc) => {
+      const on = eq[pc.slot] && validSetId(eq[pc.slot]) === id && eq[pc.slot].name === pc.name;
+      return `<div style="font-size:11px;color:${on ? 'var(--gold)' : 'var(--muted)'}">${pc.name}</div>`;
+    }).join('');
+    const bonuses = set.bonuses.map((b) => {
+      const on = worn >= b.n;
+      const txt = Object.entries(b.stats).map(([k, v]) => statLabel(k, v)).join(', ');
+      return `<div style="font-size:11px;color:${on ? 'var(--gold)' : 'var(--muted)'}">(${b.n}) ${txt}</div>`;
+    }).join('');
+    return `<div style="border-top:1px solid rgba(255,255,255,0.12);margin-top:6px;padding-top:4px;">
+      <div style="font-size:12px;color:var(--gold)">${set.name} <span style="color:var(--muted)">${worn} of ${set.pieces.length} worn</span></div>${pieces}${bonuses}</div>`;
+  }
+
   // A one-line note about class-lock (weapons) or affinity (shared gear).
   affinityNote(item) {
     const cls = this.game.player.classId;
@@ -3225,7 +3251,7 @@ export class UI {
     const score = (it) => {
       const scale = (it.affinity && it.affinity !== p.classId) ? 0.5 : 1;
       let total = 0;
-      for (const [k, v] of Object.entries(it.stats || {})) total += (v * scale) * (W[k] || 1);
+      for (const [k, v] of Object.entries(itemStatTotals(it))) total += (v * scale) * (W[k] || 1);
       return total;
     };
     let best = null, bestScore = -Infinity;
@@ -3253,7 +3279,7 @@ export class UI {
     if (equipped === item) return '';
     const eff = (it) => {
       const scale = (it.affinity && it.affinity !== p.classId) ? 0.5 : 1;
-      const m = {}; for (const [k, v] of Object.entries(it.stats || {})) m[k] = v * scale; return m;
+      const m = {}; for (const [k, v] of Object.entries(itemStatTotals(it))) m[k] = v * scale; return m;
     };
     const a = eff(item), b = eff(equipped);
     const W = {
@@ -3313,8 +3339,8 @@ export class UI {
               <div class="item-meta">${rarityName} ${item.slot} &middot; <span class="item-ilvl">iLvl ${ilvl}</span></div>
             </div>
           </div>
-          <div class="item-stats">${rows}</div>
-          ${this.affinityNote(item)}${compare}
+          <div class="item-stats">${rows}${this.affixLines(item, 'tt-stat stat-row')}</div>
+          ${this.affinityNote(item)}${this.setNote(item)}${compare}
         </div>`;
     }
     const equipBtn = $('btn-item-equip');
@@ -3349,8 +3375,9 @@ export class UI {
     tt.innerHTML = `
       <h4 class="tt-${item.rarity}">${item.icon} ${item.name}</h4>
       <div style="opacity:0.6;font-size:11px;">${RARITIES[item.rarity].name} ${item.consumable ? 'elixir' : item.slot}</div>
-      ${stats}
+      ${stats}${item.consumable ? '' : this.affixLines(item)}
       ${this.affinityNote(item)}
+      ${item.consumable ? '' : this.setNote(item)}
       ${equipped ? '' : this.compareNote(item)}
       <div style="opacity:0.5;font-size:11px;margin-top:6px;">${hint}</div>
     `;

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { CLASSES, buildHeroMesh } from './classes.js';
 import { buildAnimatedHero, skinToneById, hairToneById, eyeColorById, faceShapeById, hairStyleById } from './heroModel.js';
 import { audio } from '../core/audio.js';
+import { itemStatTotals, sanitizeAffixes, validSetId, setBonusTotals } from './loot.js';
 
 export function xpForLevel(level) {
   return Math.floor(80 * Math.pow(level, 1.4));
@@ -137,27 +138,33 @@ export class Player {
     // Offhand special-ability procs (see loot.js OFFHAND_PROCS) — one stat
     // slot each, capped below so no single item trivializes combat.
     let blockChance = 0, thorns = 0, goldFindPct = 0, killHealPct = 0;
+    const addStat = (stat, v) => {
+      if (stat === 'damagePct') dmgPct += v;
+      else if (stat === 'maxHp') maxHp += v;
+      else if (stat === 'armor') armorPct += v;
+      else if (stat === 'crit') critPct += v;
+      else if (stat === 'speed') speedPct += v;
+      else if (stat === 'regen') regenFlat += v;
+      else if (stat === 'cdr4') cdr4 += v; // ultimate (slot-4) cooldown reduction %
+      else if (stat === 'blockChance') blockChance += v;
+      else if (stat === 'thorns') thorns += v;
+      else if (stat === 'procRegen') regenFlat += v; // folds into the same regen pool/cap
+      else if (stat === 'goldFind') goldFindPct += v;
+      else if (stat === 'killHeal') killHealPct += v;
+    };
+    const setCounts = {};
     for (const item of Object.values(this.equipped)) {
       if (!item) continue;
       // Off-class gear (attuned to another class) yields HALF its stats, so
       // the same ring "better suits" the class it was made for.
       const scale = (item.affinity && item.affinity !== this.classId) ? 0.5 : 1;
-      for (const [stat, val] of Object.entries(item.stats)) {
-        const v = val * scale;
-        if (stat === 'damagePct') dmgPct += v;
-        else if (stat === 'maxHp') maxHp += v;
-        else if (stat === 'armor') armorPct += v;
-        else if (stat === 'crit') critPct += v;
-        else if (stat === 'speed') speedPct += v;
-        else if (stat === 'regen') regenFlat += v;
-        else if (stat === 'cdr4') cdr4 += v; // ultimate (slot-4) cooldown reduction %
-        else if (stat === 'blockChance') blockChance += v;
-        else if (stat === 'thorns') thorns += v;
-        else if (stat === 'procRegen') regenFlat += v; // folds into the same regen pool/cap
-        else if (stat === 'goldFind') goldFindPct += v;
-        else if (stat === 'killHeal') killHealPct += v;
-      }
+      // base stats + random affixes (affix values re-clamped inside)
+      for (const [stat, val] of Object.entries(itemStatTotals(item))) addStat(stat, val * scale);
+      const sid = validSetId(item);
+      if (sid) setCounts[sid] = (setCounts[sid] || 0) + 1;
     }
+    // Set bonuses at 2/3 worn pieces apply in full (they are not gear-scaled).
+    for (const [stat, val] of Object.entries(setBonusTotals(setCounts))) addStat(stat, val);
     // Weapon-borne reduction to the slot-4 (ultimate/AoE) ability cooldown, capped.
     this.ult4Cdr = Math.min(0.5, cdr4 / 100);
     const effDmg = dmgPct <= 100 ? dmgPct : 100 + (dmgPct - 100) * 0.5;
@@ -684,6 +691,10 @@ export class Player {
       } else {
         item.stats = {};
       }
+      // affixes: known ids only, values clamped to each affix's cap; sets: id
+      // must exist and match the slot (see loot.js sanitizeAffixes/validSetId)
+      item.affixes = sanitizeAffixes(item.affixes);
+      if (item.setId !== undefined && !validSetId(item)) delete item.setId;
       return item;
     };
 

@@ -48,7 +48,9 @@ function makeLegendary(def, floor) {
   const item = {
     id: nextItemId++, slot: def.slot, rarity: 'legendary', name: def.name,
     icon: def.icon, ilvl: floor, stats: def.stats(floor), value: 500 + floor * 40, unique: true,
+    affixes: null, // rolled below, on top of the unique's fixed stats
   };
+  item.affixes = rollAffixes(AFFIX_COUNT.legendary, floor, item.stats);
   // Old saves may hold a legendary weapon from before this system existed -
   // those simply have no `element` and stay plain (see updateHeroGear/
   // meleeAttack: both only branch on it when present). Only NEW weapon rolls
@@ -69,6 +71,9 @@ const EPIC_UNIQUES = [...GAMBLE_LEGENDARIES, ...DROP_LEGENDARIES];
 // bump is fixed and capped by the L() depth clamp inside the stat formulas,
 // so there is no runaway inflation and no new tier.
 export function dropLegendary(floor, opts = {}) {
+  // Deep bosses sometimes hand over a set piece instead (opts.classId, if the
+  // caller passes it, steers the pick toward the finder's class).
+  if (floor >= SET_MIN_FLOOR && Math.random() < SET_BOSS_CHANCE) return generateSetPiece(floor, opts.classId || 'knight');
   const item = makeLegendary(EPIC_UNIQUES[Math.floor(Math.random() * EPIC_UNIQUES.length)], floor);
   if (opts.perfectChance && Math.random() < opts.perfectChance) {
     for (const k of Object.keys(item.stats)) item.stats[k] = Math.round(item.stats[k] * 1.15);
@@ -201,6 +206,170 @@ const AFFINITY_SLOTS = ['helmet', 'chest', 'legs', 'hands', 'trinket'];
 
 const SUFFIXES = ['of Embers', 'of the Wolf', 'of Vigor', 'of the Depths', 'of Shadows', 'of the Colossus', 'of Swiftness'];
 
+// ---------------- Random affixes ----------------
+// Rare+ gear rolls named prefixes/suffixes that add stats ON TOP of the base
+// roll. Every stat here is one Player.recompute already reads, so nothing is
+// decorative; the global caps in recompute keep stacking in check. value =
+// round(base + per * sqrt(min(ilvl, 60))), the same depth curve as L() above.
+// `cap` is the hard clamp used when loading saves (formula at ilvl 60, +15%).
+const AFFIX_DEFS = [
+  { id: 'brutal',   kind: 'prefix', name: 'Brutal',   stat: 'damagePct',   base: 2, per: 1.2 },
+  { id: 'keen',     kind: 'prefix', name: 'Keen',     stat: 'crit',        base: 1, per: 0.6 },
+  { id: 'hardened', kind: 'prefix', name: 'Hardened', stat: 'armor',       base: 1, per: 0.5 },
+  { id: 'vampiric', kind: 'prefix', name: 'Vampiric', stat: 'killHeal',    base: 1, per: 0.25 },
+  { id: 'spiked',   kind: 'prefix', name: 'Spiked',   stat: 'thorns',      base: 2, per: 1.2 },
+  { id: 'gilded',   kind: 'prefix', name: 'Gilded',   stat: 'goldFind',    base: 4, per: 1.6 },
+  { id: 'arcane',   kind: 'prefix', name: 'Arcane',   stat: 'cdr4',        base: 2, per: 0.8 },
+  { id: 'warding',  kind: 'prefix', name: 'Warding',  stat: 'blockChance', base: 2, per: 0.7 },
+  { id: 'bear',     kind: 'suffix', name: 'of the Bear',   stat: 'maxHp',     base: 8, per: 5 },
+  { id: 'haste',    kind: 'suffix', name: 'of Haste',      stat: 'speed',     base: 2, per: 0.5 },
+  { id: 'vigor',    kind: 'suffix', name: 'of Vigor',      stat: 'regen',     base: 1, per: 0.3 },
+  { id: 'fox',      kind: 'suffix', name: 'of the Fox',    stat: 'crit',      base: 1, per: 0.5 },
+  { id: 'titan',    kind: 'suffix', name: 'of the Titan',  stat: 'armor',     base: 1, per: 0.6 },
+  { id: 'wolf',     kind: 'suffix', name: 'of the Wolf',   stat: 'damagePct', base: 2, per: 1.0 },
+  { id: 'plunder',  kind: 'suffix', name: 'of Plunder',    stat: 'goldFind',  base: 4, per: 1.4 },
+  { id: 'spring',   kind: 'suffix', name: 'of the Wellspring', stat: 'procRegen', base: 1, per: 0.3 },
+];
+export const AFFIXES = Object.fromEntries(AFFIX_DEFS.map((a) => [a.id, { ...a, cap: Math.round((a.base + a.per * Math.sqrt(60)) * 1.15) }]));
+const AFFIX_BY_KIND = { prefix: AFFIX_DEFS.filter((a) => a.kind === 'prefix'), suffix: AFFIX_DEFS.filter((a) => a.kind === 'suffix') };
+// rarity -> affix count (common stays plain; uniques get 3 plus their own stats)
+const AFFIX_COUNT = { common: 0, rare: 1, epic: 2, legendary: 3 };
+const AFFIX_VALUE_BONUS = 0.12; // gold value grows 12% per affix
+
+function rollAffixes(count, ilvl, baseStats = null) {
+  const s = Math.sqrt(Math.min(Math.max(ilvl || 1, 1), 60));
+  // skip stats the base item already has, so a tooltip never reads "+12% armor, +2% armor"
+  const out = [], usedStats = new Set(baseStats ? Object.keys(baseStats) : []), usedIds = new Set();
+  // 1 affix: either kind; 2: one of each; 3: two of one kind + one of the other
+  const kinds = count === 1 ? [Math.random() < 0.5 ? 'prefix' : 'suffix']
+    : count === 2 ? ['prefix', 'suffix']
+    : (Math.random() < 0.5 ? ['prefix', 'prefix', 'suffix'] : ['prefix', 'suffix', 'suffix']);
+  for (const kind of kinds.slice(0, count)) {
+    const pool = AFFIX_BY_KIND[kind].filter((a) => !usedIds.has(a.id) && !usedStats.has(a.stat));
+    if (!pool.length) continue;
+    const a = pool[Math.floor(Math.random() * pool.length)];
+    usedIds.add(a.id); usedStats.add(a.stat);
+    const value = Math.min(AFFIXES[a.id].cap, Math.max(1, Math.round((a.base + a.per * s) * (0.85 + Math.random() * 0.3))));
+    out.push({ id: a.id, stat: a.stat, value });
+  }
+  return out;
+}
+
+// Never trust save data: known ids only, stat taken from OUR table, value
+// clamped to 1..cap, at most 4 entries, no duplicate ids.
+export function sanitizeAffixes(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [], seen = new Set();
+  for (const a of raw.slice(0, 4)) {
+    const def = a && typeof a === 'object' ? AFFIXES[a.id] : null;
+    if (!def || seen.has(def.id)) continue;
+    const n = Number(a.value);
+    if (!Number.isFinite(n)) continue;
+    seen.add(def.id);
+    out.push({ id: def.id, stat: def.stat, value: Math.min(def.cap, Math.max(1, Math.round(n))) });
+  }
+  return out;
+}
+
+// Base stats plus affix stats, the figure recompute and item comparison use.
+export function itemStatTotals(item) {
+  const t = { ...(item.stats || {}) };
+  for (const a of sanitizeAffixes(item.affixes)) t[a.stat] = (t[a.stat] || 0) + a.value;
+  return t;
+}
+
+function affixName(base, affixes) {
+  const pre = affixes.find((a) => AFFIXES[a.id].kind === 'prefix');
+  const suf = affixes.find((a) => AFFIXES[a.id].kind === 'suffix');
+  return `${pre ? AFFIXES[pre.id].name + ' ' : ''}${base}${suf ? ' ' + AFFIXES[suf.id].name : ''}`;
+}
+
+// ---------------- Item sets ----------------
+// Four sets of three fixed-slot pieces, themed to the classes and acts.
+// Bonuses at 2 and 3 pieces worn are applied in Player.recompute from the
+// equipped items' setId, using only stats recompute reads. Weapon pieces are
+// class-locked like any weapon; other pieces carry the set class's affinity.
+export const ITEM_SETS = {
+  warden: {
+    name: 'Wardens of the Old Halls', cls: 'knight',
+    pieces: [
+      { slot: 'weapon', icon: '⚔️', name: 'Warden’s Greatsword' },
+      { slot: 'chest', icon: '🛡️', name: 'Warden’s Bastion' },
+      { slot: 'hands', icon: '🧤', name: 'Warden’s Grips' },
+    ],
+    bonuses: [{ n: 2, stats: { armor: 8, maxHp: 50 } }, { n: 3, stats: { damagePct: 15, killHeal: 3 } }],
+  },
+  archivist: {
+    name: 'Ashen Archivist', cls: 'mage',
+    pieces: [
+      { slot: 'weapon', icon: '🪄', name: 'Archivist’s Rod' },
+      { slot: 'helmet', icon: '⛑️', name: 'Archivist’s Cowl' },
+      { slot: 'trinket', icon: '💍', name: 'Archivist’s Signet' },
+    ],
+    bonuses: [{ n: 2, stats: { crit: 8, regen: 3 } }, { n: 3, stats: { cdr4: 20, damagePct: 12 } }],
+  },
+  stalker: {
+    name: 'Sunless Stalker', cls: 'ranger',
+    pieces: [
+      { slot: 'weapon', icon: '🏹', name: 'Stalker’s Longbow' },
+      { slot: 'legs', icon: '👖', name: 'Stalker’s Leggings' },
+      { slot: 'trinket', icon: '💍', name: 'Stalker’s Talisman' },
+    ],
+    bonuses: [{ n: 2, stats: { speed: 10, crit: 6 } }, { n: 3, stats: { damagePct: 18, goldFind: 15 } }],
+  },
+  abyssal: {
+    name: 'Abyssal Throne Regalia', cls: null,
+    pieces: [
+      { slot: 'helmet', icon: '⛑️', name: 'Abyssal Crown' },
+      { slot: 'legs', icon: '👖', name: 'Abyssal Greaves' },
+      { slot: 'offhand', icon: '🏮', name: 'Abyssal Lantern' },
+    ],
+    bonuses: [{ n: 2, stats: { maxHp: 80, thorns: 8 } }, { n: 3, stats: { blockChance: 10, procRegen: 4 } }],
+  },
+};
+const SET_IDS = Object.keys(ITEM_SETS);
+const SET_MIN_FLOOR = 10;
+const SET_DROP_CHANCE = 0.06;      // per epic gear roll on floor 10+
+const SET_BOSS_CHANCE = 0.3;       // per dropLegendary call on floor 10+
+
+// A set id only counts if it exists and the item sits in one of that set's slots.
+export function validSetId(item) {
+  const set = item && ITEM_SETS[item.setId];
+  return set && set.pieces.some((p) => p.slot === item.slot) ? item.setId : null;
+}
+
+// Active bonus stats for a map of setId -> pieces worn.
+export function setBonusTotals(counts) {
+  const t = {};
+  for (const [id, n] of Object.entries(counts)) {
+    for (const b of ITEM_SETS[id].bonuses) {
+      if (n >= b.n) for (const [k, v] of Object.entries(b.stats)) t[k] = (t[k] || 0) + v;
+    }
+  }
+  return t;
+}
+
+function generateSetPiece(floor, classId, setId = null) {
+  // favour the finder's class so a weapon piece is usable, but any set can drop
+  const mine = SET_IDS.filter((id) => ITEM_SETS[id].cls === classId || !ITEM_SETS[id].cls);
+  const pool = !setId && Math.random() < 0.7 ? mine : SET_IDS;
+  const id = setId || pool[Math.floor(Math.random() * pool.length)];
+  const set = ITEM_SETS[id];
+  const piece = set.pieces[Math.floor(Math.random() * set.pieces.length)];
+  const ilvl = floor;
+  const power = (Math.sqrt(ilvl) * 1.7 + Math.random()) * RARITIES.epic.mult;
+  const stats = SLOT_DEFS[piece.slot].stats(power);
+  const affixes = rollAffixes(AFFIX_COUNT.epic, ilvl, stats);
+  const weaponLike = piece.slot === 'weapon';
+  const lockedClass = weaponLike ? set.cls : null;
+  return {
+    id: nextItemId++, slot: piece.slot, rarity: 'epic', name: piece.name, icon: piece.icon,
+    ilvl, stats, affixes, setId: id,
+    value: Math.round((14 + ilvl * 6) * RARITIES.epic.mult * (1 + AFFIX_VALUE_BONUS * affixes.length) * 1.5),
+    forClass: lockedClass, affinity: weaponLike ? null : set.cls,
+  };
+}
+
 let nextItemId = 1;
 // Shared id source so consumables/elixirs get unique ids too.
 export function newItemId() { return nextItemId++; }
@@ -257,6 +426,7 @@ export function generateGear(floor, forcedRarity = null, classId = 'knight', ctx
   const offhandLocked = isOffhand && Math.random() < OFFHAND_CLASS_LOCK_CHANCE;
   const isClassLocked = isWeapon || offhandLocked;
   const rarity = forcedRarity || rollRarity(floor + (ctx?.elite ? ELITE_RARITY_BONUS : 0));
+  if (rarity === 'epic' && floor >= SET_MIN_FLOOR && Math.random() < SET_DROP_CHANCE) return generateSetPiece(floor, classId);
 
   // All-slots-filled upgrade bias: once every slot is worn, aim the item level
   // slightly above the piece currently in the chosen slot so drops trend
@@ -307,24 +477,29 @@ export function generateGear(floor, forcedRarity = null, classId = 'knight', ctx
 
   const prefix = def.prefixes[Math.min(def.prefixes.length - 1, Math.floor(power / 2.2))];
   let name = `${prefix} ${def.names[Math.floor(Math.random() * def.names.length)]}`;
-  if (rarity === 'epic') name += ` ${SUFFIXES[Math.floor(Math.random() * SUFFIXES.length)]}`;
+  const affixes = rollAffixes(AFFIX_COUNT[rarity] || 0, ilvl, stats);
+  // a rolled suffix affix replaces the old flavour suffix so names stay short
+  name = affixName(name, affixes);
+  if (rarity === 'epic' && !affixes.some((a) => AFFIXES[a.id].kind === 'suffix')) name += ` ${SUFFIXES[Math.floor(Math.random() * SUFFIXES.length)]}`;
 
-  const value = Math.round((14 + ilvl * 6) * RARITIES[rarity].mult);
+  const value = Math.round((14 + ilvl * 6) * RARITIES[rarity].mult * (1 + AFFIX_VALUE_BONUS * affixes.length));
   // weapons and class-locked offhands carry the class that can wield them;
   // everything else (including universal offhands) carries affinity instead.
   const forClass = isClassLocked ? classId : null;
-  return { id: nextItemId++, slot, rarity, name, icon: def.icon, ilvl, stats, value, forClass, affinity };
+  return { id: nextItemId++, slot, rarity, name, icon: def.icon, ilvl, stats, affixes, value, forClass, affinity };
 }
 
 // Gold received when selling (items from old saves may lack a stored value).
 export function sellValue(item) {
   if (item.value) return Math.round(item.value * 0.5);
-  return Math.round(10 * RARITIES[item.rarity].mult);
+  // old/value-less items: scale the flat fallback by affix count and set pieces
+  const n = sanitizeAffixes(item.affixes).length;
+  return Math.round(10 * RARITIES[item.rarity].mult * (1 + AFFIX_VALUE_BONUS * n) * (validSetId(item) ? 1.5 : 1));
 }
 
 // Vendor asking price.
 export function buyPrice(item) {
-  return item.value || Math.round(20 * RARITIES[item.rarity].mult);
+  return item.value || Math.round(20 * RARITIES[item.rarity].mult * (1 + AFFIX_VALUE_BONUS * sanitizeAffixes(item.affixes).length));
 }
 
 export function statLabel(stat, val) {
