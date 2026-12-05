@@ -610,6 +610,7 @@ export function buildTavernInterior() {
   // isn't loaded, buildNpcModel returns null and the box barkeep above stays
   // visible as the fallback. She keeps her held mug in hand.
   const barlow = buildNpcModel('mage', 'Magda', { gender: 'female', skinTone: 'tan' });
+  let routeMagda = null; // set below once her waypoints exist, run once the furniture colliders do
   if (barlow) {
     for (let i = keeper.children.length - 1; i >= 0; i--) {
       const c = keeper.children[i];
@@ -666,6 +667,61 @@ export function buildTavernInterior() {
       { x: roundX, z: visitTable.z, y: 0 },        // down the open floor to the table's row
       { x: visitTable.x + 1.6, z: visitTable.z, y: 0 }, // stand beside the table
     ];
+    // Her floor leg (step off the duckboard -> stand beside the table) is
+    // routed around the real furniture footprints with her body radius once
+    // the colliders exist (end of this function). The hand-picked straight
+    // legs ran her down a line through a chair at the table beside the bar.
+    routeMagda = (cs) => {
+      const R = 0.42, STEP = 0.2;
+      const x0 = TILE + R, x1 = (W - 1) * TILE - R, z0 = barAabbZ1, z1 = (H - 1) * TILE - R;
+      const tgrid = generateTavernInterior().grid;
+      const free = (x, z) => {
+        if (x < x0 || x > x1 || z < z0 || z > z1 || inBar(x, z)) return false;
+        for (const [ox, oz] of [[-R, -R], [R, -R], [-R, R], [R, R]]) {
+          const row = tgrid[Math.floor((z + oz) / TILE)];
+          if (!row || row[Math.floor((x + ox) / TILE)] !== FLOOR) return false;
+        }
+        for (const k of cs) {
+          const dx = x - k.x, dz = z - k.z, lx = dx * k.c - dz * k.s, lz = dx * k.s + dz * k.c;
+          if (Math.abs(lx) < k.hx + R && Math.abs(lz) < k.hz + R) return false;
+        }
+        return true;
+      };
+      const nx = Math.ceil((x1 - x0) / STEP) + 1, nz = Math.ceil((z1 - z0) / STEP) + 1;
+      const cell = (x, z) => [Math.round((x - x0) / STEP), Math.round((z - z0) / STEP)];
+      const pos = (i, j) => ({ x: x0 + i * STEP, z: z0 + j * STEP });
+      const nearestFree = (x, z) => {
+        const [ci, cj] = cell(x, z);
+        for (let rr = 0; rr < 12; rr++) for (let di = -rr; di <= rr; di++) for (let dj = -rr; dj <= rr; dj++) {
+          if (Math.max(Math.abs(di), Math.abs(dj)) !== rr) continue;
+          const q = pos(ci + di, cj + dj); if (free(q.x, q.z)) return [ci + di, cj + dj];
+        }
+        return null;
+      };
+      const a = nearestFree(path[1].x, path[1].z), b = nearestFree(path[3].x, path[3].z);
+      if (!a || !b) return;
+      const prev = new Int32Array(nx * nz).fill(-1), seen = new Uint8Array(nx * nz);
+      const q = [a[0] + a[1] * nx]; seen[q[0]] = 1;
+      const goal = b[0] + b[1] * nx;
+      for (let h = 0; h < q.length && !seen[goal]; h++) {
+        const c = q[h], i = c % nx, j = (c / nx) | 0;
+        for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+          const ii = i + di, jj = j + dj, n = ii + jj * nx;
+          if (ii < 0 || jj < 0 || ii >= nx || jj >= nz || seen[n]) continue;
+          const pp = pos(ii, jj); if (!free(pp.x, pp.z)) continue;
+          seen[n] = 1; prev[n] = c; q.push(n);
+        }
+      }
+      if (!seen[goal]) return; // keep the hand route rather than strand her
+      const pts = [];
+      for (let c = goal; c !== -1; c = prev[c]) pts.unshift(pos(c % nx, (c / nx) | 0));
+      // string-pull: keep only the corners a straight walk can't skip
+      const clear = (p, r) => { const n = Math.ceil(Math.hypot(r.x - p.x, r.z - p.z) / 0.1); for (let t = 1; t < n; t++) if (!free(p.x + (r.x - p.x) * t / n, p.z + (r.z - p.z) * t / n)) return false; return true; };
+      const legs = [pts[0]];
+      for (let k = 1; k < pts.length; k++) if (!clear(legs[legs.length - 1], pts[k])) legs.push(pts[k - 1]);
+      legs.push(pts[pts.length - 1]);
+      path.splice(1, path.length - 1, { x: path[1].x, z: path[1].z, y: 0 }, ...legs.map((p) => ({ x: p.x, z: p.z, y: 0 })));
+    };
     const randPace = () => ({ x: paceLeftX + Math.random() * (paceRightX - paceLeftX), z: barZ });
     // 1.3 u/s (was 0.6): at the old crawl her stride barely covered ground so
     // the walk read as gliding-in-place (896). A brisker travel speed makes the
@@ -1828,6 +1884,7 @@ export function buildTavernInterior() {
     colliders.push(boxCollider((_bb.min.x + _bb.max.x) / 2, (_bb.min.z + _bb.max.z) / 2,
       (_bb.max.x - _bb.min.x) / 2 - 0.04, (_bb.max.z - _bb.min.z) / 2 - 0.04));
   }
+  routeMagda?.(colliders);
 
   return {
     group,
