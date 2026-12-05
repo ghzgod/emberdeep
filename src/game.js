@@ -894,6 +894,7 @@ export class Game {
   }
 
   loadTavern() {
+    this._supersedeLoads();
     // resume the stashed room if we left it moments ago (763)
     const keep = this._tavernKeep;
     const resume = keep && performance.now() - keep.at < 60000;
@@ -1147,6 +1148,7 @@ export class Game {
   // tavern flag (inTavern) so the guarded per-frame tavern code no-ops safely,
   // plus inUpstairs to swap the stair interacts and the floor label.
   loadTavernUpstairs(opts = {}) {
+    this._supersedeLoads();
     this._stashTavern(); // the ground floor resumes exactly when you come back down (763)
     this.teardownFloor();
     this.inTown = true;
@@ -1203,6 +1205,7 @@ export class Game {
   // loadTavernUpstairs: shares inTavern (so the guarded per-frame tavern code
   // no-ops safely down here) plus inCellar to swap the stair interact + label.
   loadTavernCellar() {
+    this._supersedeLoads();
     this._stashTavern(); // the ground floor resumes exactly when you come back up (763)
     this.teardownFloor();
     this.inTown = true;
@@ -1264,6 +1267,7 @@ export class Game {
 
   // ---------------- town ----------------
   loadTown(opts = {}) {
+    this._supersedeLoads();
     this._stashTavern(); // quick re-entry resumes the same room (763)
     this.teardownFloor();
     this.inTown = true;
@@ -3751,10 +3755,25 @@ export class Game {
   // the work (generation -> mesh build -> entities -> lighting/reflection) so
   // the bar reflects genuine progress rather than a fake timer. Async only so
   // the bar can paint between stages; callers fire-and-forget it.
+  // A synchronous scene load (town, tavern rooms) replaces whatever an
+  // in-flight async loadFloor was building: its next await sees the bumped
+  // generation and stops, and _loading is released here since that load
+  // will never reach its own reset.
+  _supersedeLoads() {
+    this._loadGen = (this._loadGen || 0) + 1;
+    if (this._loading) { this._loading = false; this.ui.hideLoading(); }
+  }
+
   async loadFloor(floor) {
     this._loading = true;
+    // Loads can overlap (a co-op world message or a second stair trigger arrives
+    // mid-load). Each await below hands off to the newest load: without this an
+    // older load finished, cleared _loading and let a frame run against the
+    // newer load's torn-down world (null dungeonMeshes).
+    const gen = this._loadGen = (this._loadGen || 0) + 1;
     this.ui.showLoading(0.04, 'Shaping the depths…');
     await this._yieldFrame();
+    if (gen !== this._loadGen) return; // a newer load took over; it owns _loading
 
     this.teardownFloor();
     // a run starts when the hero steps from town into the dungeon (never on
@@ -3795,12 +3814,14 @@ export class Game {
     }
     this.ui.showLoading(0.3, 'Carving halls…');
     await this._yieldFrame();
+    if (gen !== this._loadGen) return; // a newer load took over; it owns _loading
 
     // stage 2: build the floor meshes (walls/props/lighting geometry)
     this.dungeonMeshes = buildDungeonMeshes(this.dungeon, theme, floor);
     this.scene.add(this.dungeonMeshes.group);
     this.ui.showLoading(0.6, 'Raising the stone…');
     await this._yieldFrame();
+    if (gen !== this._loadGen) return; // a newer load took over; it owns _loading
 
     // grid copy for door state
     this.openedDoors = new Set();
@@ -3871,6 +3892,7 @@ export class Game {
     // stage 4: lighting, minimap, environment reflection
     this.ui.showLoading(0.85, 'Lighting the torches…');
     await this._yieldFrame();
+    if (gen !== this._loadGen) return; // a newer load took over; it owns _loading
     this.setupTorchLights(theme);
     this.ui.minimap.setDungeon(this.dungeon);
     this.ui.showFloorBanner(this.floorBannerTitle(), theme.name, true);
@@ -3895,6 +3917,7 @@ export class Game {
     // combat hitch. Doing it here folds the cost into the loading screen.
     this.ui.showLoading(0.95, 'Preparing shaders…');
     await this._prewarmScene();
+    if (gen !== this._loadGen) return; // a newer load took over; it owns _loading
 
     // floor ready + player placed: drop the loading screen.
     this.ui.setLoadingProgress(1, 'Ready');
