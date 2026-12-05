@@ -1,7 +1,7 @@
 // Tavern social simulation (1038/1039): persistent NPC personalities that drift
 // with events, an opinion graph between the regulars (and the player), and the
 // bar fights that grow out of feuds. Runs on plain rules, so it works offline;
-// describe() feeds the same state to the banter LLM prompt.
+// describe() feeds the same state to the banter dialogue prompt.
 import { roaster } from './roaster.js';
 import { audio } from '../core/audio.js';
 
@@ -21,6 +21,7 @@ const TICK_S = 1;            // the sim ticks at 1 Hz; only a live fight or walk
 const SLOW_S = 60;           // decay and random walk once a minute
 const GOSSIP_S = 90;         // two friendly NPCs compare notes about the hero
 const SEAT_APART = 2.6;      // closer than this counts as sitting together
+const ARGUE_GAP_MS = 5 * 60 * 1000; // at most one argument in five minutes, so a sour pair cannot snowball
 const SEAT_COOLDOWN_MS = 3 * 60 * 1000;
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -118,6 +119,7 @@ export class Social {
     this._feudT = 0;
     this.lastSeatAt = 0;
     this.arguments = 0;
+    this.lastArgumentAt = 0;
   }
 
   serialize() {
@@ -279,6 +281,9 @@ export class Social {
     bt.sum += lineTone(text);
   }
 
+  // The room's conversation was dropped (hero left the floor): forget the forced tone.
+  banterAbort() { this._bt = null; }
+
   banterEnd() {
     const bt = this._bt;
     this._bt = null;
@@ -286,6 +291,7 @@ export class Social {
     const ids = [...bt.who].filter((w) => NPC_IDS.includes(w));
     if (ids.length < 2) return;
     const tone = bt.force || (bt.sum >= 1 ? 1 : bt.sum <= -1 ? -1 : 0);
+    if (bt.force === -1) { this.arguments++; this.lastArgumentAt = Date.now(); } // counted once the snipe has played
     this.event('npc_talk', { a: ids[0], b: ids[1], tone });
   }
 
@@ -300,14 +306,13 @@ export class Social {
     const warmth = (this.trait(a, 'warmth') + this.trait(b, 'warmth')) / 2;
     let kind = null;
     // Magda stays civil with her customers, so only the regulars snipe (1039)
-    if (o <= -3 && a !== 'magda' && b !== 'magda' && Math.random() < 0.4 + 0.5 * temper) kind = 'snipe';
+    if (o <= -3 && a !== 'magda' && b !== 'magda' && Date.now() - (this.lastArgumentAt || 0) > ARGUE_GAP_MS && Math.random() < 0.4 + 0.5 * temper) kind = 'snipe';
     else if (o >= 4 && Math.random() < 0.2 + 0.4 * warmth) kind = 'friendly';
     if (!kind) return null;
     const convo = roaster.toneConvo(kind);
     // the exchange itself settles how the pair feel afterwards, so a snipe is a
     // real argument (feud grows) and a friendly one a real bonding moment
     this._bt = { who: new Set(), sum: 0, force: kind === 'snipe' ? -1 : 1 };
-    if (kind === 'snipe') { this.arguments++; this.lastArgumentAt = Date.now(); }
     return convo;
   }
 
@@ -502,12 +507,18 @@ export class Social {
     }
   }
 
+  // The hero's own stool (seated, or standing on it) is never a destination (1039).
+  _heroHolds(s) {
+    const g = this.game, p = g.player?.pos;
+    return s === g.seatedAt || (!!p && Math.hypot(p.x - s.x, p.z - s.z) < 0.9);
+  }
+
   _startMove(pm, stay) {
     const seats = this.game.dungeonMeshes?.seats || [];
     let best = null, bestD = 1e9;
     for (const s of seats) {
       if (s.kind !== 'table' && s.kind !== 'bar') continue;
-      if (this.game._seatTaken(s)) continue;
+      if (this.game._seatTaken(s) || this._heroHolds(s)) continue;
       if (Math.hypot(s.x - stay.x, s.z - stay.z) < 3.8) continue;
       const d = Math.hypot(s.x - pm.x, s.z - pm.z);
       if (d < bestD) { best = s; bestD = d; }
@@ -516,7 +527,7 @@ export class Social {
     const perch = best.kind === 'bar' ? 0.46 : 0.4;
     this.mover = {
       pm, tx: best.x, tz: best.z, perch, yaw: Math.atan2((best.faceX ?? best.x) - best.x, (best.faceZ ?? best.z) - best.z),
-      kind: best.kind, phase: 'rise', t: 0, y0: pm.mesh.position.y,
+      kind: best.kind, seat: best, orig: { x: pm.x, z: pm.z, y: pm.mesh.position.y, ry: pm.mesh.rotation.y }, phase: 'rise', t: 0, y0: pm.mesh.position.y, stuckT: 0,
     };
     pm._brawling = true; // out of reach while it walks (same gate as a brawl)
     this.lastSeatAt = Date.now();
@@ -536,17 +547,37 @@ export class Social {
       if (k >= 1) { m.phase = 'walk'; m.t = 0; }
     } else if (m.phase === 'walk') {
       this._face(pm, m.tx, m.tz);
-      const done = this._stepToward(pm, m.tx, m.tz, dt);
+      if (this._heroHolds(m.seat) || this.game._seatTaken(m.seat)) { this._endMove(true); return; } // the hero took it mid-walk
+      const done = this._slideToward(m, dt);
       if (done || m.t > 20) { m.phase = 'sit'; m.t = 0; }
     } else {
       const k = Math.min(1, m.t / 0.4);
       pm.mesh.position.y = m.perch * k;
       if (k >= 1) {
+        if (this._heroHolds(m.seat)) { this._endMove(true); return; }
         this._place(pm, m.tx, m.tz, m.perch);
         pm.mesh.rotation.y = m.yaw; pm.seatYaw = m.yaw; pm.seat = m.kind;
         this._endMove(false);
       }
     }
+  }
+
+  // Walk toward the seat, sliding around tables and the counter on the axes that
+  // stay walkable; the stool sits inside a collider so the last step is free.
+  // Wedged for half a second: finish the walk (same snap as the bar date walk).
+  _slideToward(m, dt) {
+    const pm = m.pm, g = this.game;
+    const dx = m.tx - pm.x, dz = m.tz - pm.z, d = Math.hypot(dx, dz);
+    if (d < 0.02) return true;
+    const sd = Math.min(d, WALK_SPEED * dt), ox = pm.x, oz = pm.z;
+    const nx = ox + dx / d * sd, nz = oz + dz / d * sd;
+    const free = d < 0.9 || !g.isWalkable(ox, oz, 0.3);
+    const x = free || g.isWalkable(nx, oz, 0.3) ? nx : ox;
+    const z = free || g.isWalkable(x, nz, 0.3) ? nz : oz;
+    this._place(pm, x, z, pm.mesh.position.y);
+    m.stuckT = Math.hypot(x - ox, z - oz) > sd * 0.25 ? 0 : m.stuckT + dt;
+    if (m.stuckT > 0.6) { this._place(pm, m.tx, m.tz, pm.mesh.position.y); return true; }
+    return d - sd < 0.02;
   }
 
   _endMove(abort) {
@@ -555,7 +586,8 @@ export class Social {
     if (!m) return;
     m.pm._brawling = false;
     m.pm.lookTo = null;
-    if (abort && m.pm.mesh) m.pm.mesh.position.y = m.perch;
+    // aborted: back to the stool it left, not stranded in the aisle
+    if (abort && m.pm.mesh) { this._place(m.pm, m.orig.x, m.orig.z, m.orig.y); m.pm.mesh.rotation.y = m.orig.ry; }
   }
 
   // ---------------- the fight ----------------

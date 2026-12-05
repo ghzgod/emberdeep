@@ -8154,7 +8154,7 @@ export class Game {
     // so "Talk to Old Fenwick" never floats over someone mid-sentence; the
     // next poll after the speech finishes brings it straight back. Portals,
     // stairs and doors are unaffected.
-    { const fc = this.social.fightCandidate(); if (fc) candidate = fc; } // 1039: 'Break it up' while the regulars brawl
+    { const fc = this.social.fightCandidate(); if (fc && (!candidate || candidate.icon === '🪑' || candidate.talk)) candidate = fc; } // 1039: 'Break it up' while the regulars brawl
     if (candidate?.talk && this.npcSpeechActive()) candidate = null;
 
     // 932: if the player tapped away to dismiss this exact prompt, keep it
@@ -8875,7 +8875,7 @@ export class Game {
           }
         }
       }
-    } else if (this._tavernConvo) { this._tavernConvo = null; }
+    } else if (this._tavernConvo) { this._tavernConvo = null; this.social.banterAbort(); }
 
     // tavern smoke + hearth idle animation data from the mesh builder
     const puffs = this.dungeonMeshes.smokePuffs;
