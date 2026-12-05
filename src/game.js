@@ -12,7 +12,7 @@ import { attachEnemyModel, typeModelKey, bossModelKey } from './entities/enemyMo
 import { buildAnimatedHero, tintHoodedHeadMap, anchorToBodyBone, applyRobeTint } from './entities/heroModel.js';
 import { CLASSES, buildHeroMesh } from './entities/classes.js';
 import { ProjectileSystem } from './entities/projectiles.js';
-import { LootSystem, generateGear, rollRarity, sellValue, gambleItem, dropLegendary, RARITIES, newItemId, WEAPON_ELEMENTS } from './entities/loot.js';
+import { LootSystem, generateGear, sellValue, gambleItem, dropLegendary, RARITIES, newItemId, WEAPON_ELEMENTS } from './entities/loot.js';
 
 // Alchemist buff elixirs: consumables drunk from the inventory that grant a
 // temporary boon via the existing buff system (damageMult / damageTakenMult).
@@ -63,6 +63,14 @@ function makeGearGlow(color, size) {
 // .includes() every frame).
 const LOADOUT_SLOTS = ['weapon', 'helmet', 'chest', 'legs', 'hands', 'trinket', 'offhand'];
 const PAUSE_STATES = new Set(['dead', 'victory', 'inventory', 'paused', 'shop', 'quest', 'skills', 'story', 'notices', 'chatlog']);
+
+// Shortest-arc angle ease, frame-rate independent (1 - exp(-k*dt)); never spins
+// the long way across the -pi/pi seam. Allocation-free.
+function stepAngle(cur, target, k, dt) {
+  let d = (target - cur) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2; else if (d < -Math.PI) d += Math.PI * 2;
+  return cur + d * (1 - Math.exp(-k * dt));
+}
 
 // Free GPU resources under root: geometry, material(s), every texture on each
 // material, InstancedMesh buffers. Anything flagged userData.shared === true
@@ -1114,7 +1122,7 @@ export class Game {
   // muffled couple can be heard through the door every so often. Driven from the
   // upstairs tick; lines are canned + crude (18+), voiced low + shown as a
   // '(muffled, through the door)' caption. No on-screen content.
-  _tickOccupiedRoom(dt) {
+  _tickOccupiedRoom(_dt) {
     const r = this._occupiedRoom;
     if (!r || !this.inUpstairs) return;
     // 968(g): EAVESDROP only up close - the muffled sound carries ~3.2u through
@@ -1992,7 +2000,6 @@ export class Game {
   }
 
   _currentChoices(pm, female) {
-    const adult = this.settings.adult18;
     let list;
     if (pm._llmOptions && pm._llmOptions.length) {
       const tierOf = (w) => (w <= -1 ? 0 : w === 0 ? 1 : w === 1 ? 2 : 3);
@@ -2826,7 +2833,7 @@ export class Game {
     ov.textContent = 'The lantern winks out…';
     // bsc loops as the bed; gb plays once (11.85s)
     const bsc = mod ? play(mod.bscLoop, { loop: true, volume: 0.55 }) : null;
-    const gb = mod ? play(mod.gbOnce, { volume: 0.8 }) : null;
+    if (mod) play(mod.gbOnce, { volume: 0.8 });
     const GB_LEN = 11853, BR_LEN = 12000;
     // 3s after gb ends: fade the bsc loop out over ~1s, then start br
     // 934: partway through the blackout, a chance the patrons DOWNSTAIRS holler
@@ -2849,7 +2856,7 @@ export class Game {
     T(GB_LEN + 3000, () => {
       if (bsc) audio.stopData(bsc, 1.0); // fade the loop out over 1s
       ov.textContent = '— some time later —';
-      const br = mod ? play(mod.brOnce, { volume: 0.75 }) : null;
+      if (mod) play(mod.brOnce, { volume: 0.75 });
       // when br finishes, bring the lights back up + morning-after line
       T(BR_LEN + 400, () => {
         ov.style.opacity = '0';
@@ -3597,7 +3604,7 @@ export class Game {
     });
     net.on('pos', (msg, from) => {
       const rp = this.ensureRemotePlayer(from, msg.cls, null, { gender: msg.gn, skinTone: msg.sk, hairColor: msg.hc, eyeColor: msg.ec, faceShape: msg.fs, hairStyle: msg.hs });
-      rp.target.set(msg.x, 0, msg.z);
+      rp.target.set(msg.x, this.heightAt(msg.x, msg.z), msg.z);
       rp.aim = msg.aim;
       rp.moving = !!msg.mv;
       rp.dead = !!msg.dead;
@@ -3682,7 +3689,7 @@ export class Game {
       for (const pl of msg.pl) {
         if (pl.id === myId) continue;
         const rp = this.ensureRemotePlayer(pl.id, pl.cls, pl.nm, { gender: pl.gn, skinTone: pl.sk, hairColor: pl.hc, eyeColor: pl.ec, faceShape: pl.fs, hairStyle: pl.hs });
-        rp.target.set(pl.x, 0, pl.z);
+        rp.target.set(pl.x, this.heightAt(pl.x, pl.z), pl.z);
         rp.aim = pl.aim;
         rp.moving = !!pl.mv;
         rp.dead = !!pl.dead;
@@ -3698,9 +3705,17 @@ export class Game {
         if (!seen.has(id) && id !== myId) this.removeRemotePlayer(id);
       }
       for (const en of msg.en) {
-        const [id, x, z, hp] = en;
+        const [id, x, z, hp, face, atk] = en; // face/atk absent from an older host
         const m = this.enemies.find((e) => e.netId === id);
-        if (m && !m.dead) { m.targetPos.set(x, 0, z); m.hp = hp; }
+        if (m && !m.dead) {
+          m.targetPos.set(x, this.heightAt(x, z), z); m.hp = hp;
+          if (face !== undefined) {
+            m.netFace = face;
+            // rising edge of the host's windup = one swing on this guest
+            if (atk && !m.netAtk) m.mesh.userData?.anim?.playAttack?.();
+            m.netAtk = atk | 0;
+          }
+        }
       }
     });
     net.on('espawn', (msg) => {
@@ -3931,9 +3946,11 @@ export class Game {
   updateGuestMirrors(dt) {
     for (const m of this.enemies) {
       if (m.dead) continue;
-      m.pos.lerp(m.targetPos, Math.min(1, 12 * dt));
+      m.pos.lerp(m.targetPos, 1 - Math.exp(-12 * dt));
       m.mesh.position.copy(m.pos);
-      if (!this.player.dead) {
+      if (m.netFace !== undefined) {
+        m.mesh.rotation.y = stepAngle(m.mesh.rotation.y, m.netFace, 14, dt);
+      } else if (!this.player.dead) {
         m.mesh.rotation.y = Math.atan2(this.player.pos.x - m.pos.x, this.player.pos.z - m.pos.z);
       }
       // Animate mirrored mobs on the guest too. Mirror enemies are plain object
@@ -4350,7 +4367,7 @@ export class Game {
         // wrong buries add-ons inside the dome or floats them off in space.
         if (!hat.userData._bbox) { hat.geometry.computeBoundingBox(); hat.userData._bbox = hat.geometry.boundingBox.clone(); }
         const hbb = hat.userData._bbox;
-        const hTop = hbb.max.y, hMidY = (hbb.min.y + hbb.max.y) / 2, hMidZ = (hbb.min.z + hbb.max.z) / 2;
+        const hMidY = (hbb.min.y + hbb.max.y) / 2, hMidZ = (hbb.min.z + hbb.max.z) / 2;
         const hW = (hbb.max.x - hbb.min.x) / 2;
         const fancy = elaborate(it.rarity);
         const wantsHorns = fancy || r3 > 0.72;
@@ -4957,8 +4974,10 @@ export class Game {
     // square (every Embervale is the same place), or the tavern.
     const zone = this.myZone();
     for (const rp of this.remotePlayers.values()) {
-      rp.mesh.position.lerp(rp.target, Math.min(1, 10 * dt));
-      rp.mesh.rotation.y = Math.PI / 2 - rp.aim;
+      rp.mesh.position.lerp(rp.target, 1 - Math.exp(-11 * dt)); // ~0.17/frame at 60fps
+      const wantYaw = Math.PI / 2 - rp.aim;
+      rp.mesh.rotation.y = rp._rotInit ? stepAngle(rp.mesh.rotation.y, wantYaw, 18, dt) : wantYaw;
+      rp._rotInit = true;
       const visible = !rp.dead && (rp.zone || 0) === zone;
       rp.mesh.visible = visible;
       // name + level always; health bar only while in the dungeon (zone 0)
@@ -5068,10 +5087,20 @@ export class Game {
     // allowlist: only floor, plank bridges and OPEN doors are walkable;
     // walls, void, chasms and rubble all block movement. Four corners checked
     // with no allocation; the door key string is built only for DOOR tiles.
-    return this._cornerWalkable(x - radius, z - radius)
+    if (!(this._cornerWalkable(x - radius, z - radius)
       && this._cornerWalkable(x + radius, z - radius)
       && this._cornerWalkable(x - radius, z + radius)
-      && this._cornerWalkable(x + radius, z + radius);
+      && this._cornerWalkable(x + radius, z + radius))) return false;
+    // Tavern furniture off the WALL grid (stools, kegs, crate): AABB overlap with
+    // the hero's square footprint. No colliders (dungeon, town, upstairs) = no cost.
+    const cs = this.inTavern ? this.dungeonMeshes?.colliders : null;
+    if (cs) {
+      for (let i = 0; i < cs.length; i++) {
+        const c = cs[i];
+        if (x + radius > c.x0 && x - radius < c.x1 && z + radius > c.z0 && z - radius < c.z1) return false;
+      }
+    }
+    return true;
   }
 
   _cornerWalkable(cx, cz) {
@@ -5088,6 +5117,8 @@ export class Game {
     for (let i = 1; i < steps; i++) {
       const t = this.tileAt(a.x + (dx * i) / steps, a.z + (dz * i) / steps);
       if (t === WALL) return false;
+      // A closed door blocks sight like a wall; key built only for DOOR tiles.
+      if (t === DOOR && !this.openedDoors.has(`${Math.floor((a.x + (dx * i) / steps) / TILE)},${Math.floor((a.z + (dz * i) / steps) / TILE)}`)) return false;
     }
     return true;
   }
@@ -5096,22 +5127,49 @@ export class Game {
   // tile by tile and take the first centre that is walkable with clearance.
   unstickPlayer() {
     const p = this.player;
-    for (let r = 1; r <= 8; r++) {
-      for (let ox = -r; ox <= r; ox++) {
-        for (let oz = -r; oz <= r; oz++) {
-          if (Math.max(Math.abs(ox), Math.abs(oz)) !== r) continue; // ring only
-          const x = p.pos.x + ox * TILE, z = p.pos.z + oz * TILE;
-          if (!this.isWalkable(x, z, 0.35)) continue;
-          p.pos.set(x, 0, z);
-          // Plain wording (874): the old 'Freed from the stone' read as a
-          // status effect that doesn't exist and confused players when it fired.
-          this.ui.floaters?.spawn(p.pos, 'Pulled you free', 'crit');
-          audio.play('blink', { volume: 0.5 });
-          return true;
+    const g = this.dungeon;
+    let tx = -1, tz = -1;
+    const ls = this._lastSafe;
+    // 1006-era fix (1008): flood-fill walkable tiles from where the hero last stood
+    // freely, then land on the reachable tile nearest to where they are stuck.
+    // The old first-ring hit could jump through a wall into a sealed pocket.
+    if (ls && ls.g === g && this.isWalkable(ls.x, ls.z, 0.35)) {
+      const seen = new Set();
+      const q = [[Math.floor(ls.x / TILE), Math.floor(ls.z / TILE)]];
+      seen.add(q[0][0] + ',' + q[0][1]);
+      let bestD = Infinity;
+      for (let h = 0; h < q.length && q.length < 6000; h++) {
+        const [cx, cz] = q[h];
+        const wx = (cx + 0.5) * TILE, wz = (cz + 0.5) * TILE;
+        if (!this.isWalkable(wx, wz, 0.35)) continue;
+        const d = Math.hypot(wx - p.pos.x, wz - p.pos.z);
+        if (d < bestD) { bestD = d; tx = wx; tz = wz; }
+        for (const [ox, oz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const k = (cx + ox) + ',' + (cz + oz);
+          if (!seen.has(k)) { seen.add(k); q.push([cx + ox, cz + oz]); }
         }
       }
     }
-    return false;
+    if (tx < 0) {
+      // no usable history: spiral outward, first walkable ring tile
+      outer: for (let r = 1; r <= 8; r++) {
+        for (let ox = -r; ox <= r; ox++) {
+          for (let oz = -r; oz <= r; oz++) {
+            if (Math.max(Math.abs(ox), Math.abs(oz)) !== r) continue; // ring only
+            const x = p.pos.x + ox * TILE, z = p.pos.z + oz * TILE;
+            if (!this.isWalkable(x, z, 0.35)) continue;
+            tx = x; tz = z; break outer;
+          }
+        }
+      }
+    }
+    if (tx < 0) return false;
+    p.pos.set(tx, this.heightAt(tx, tz), tz);
+    // Plain wording (874): the old 'Freed from the stone' read as a
+    // status effect that doesn't exist and confused players when it fired.
+    this.ui.floaters?.spawn(p.pos, 'Pulled you free', 'crit');
+    audio.play('blink', { volume: 0.5 });
+    return true;
   }
 
   // ---------------- combat API ----------------
@@ -6136,6 +6194,11 @@ export class Game {
         }
       }
       if (embedded || freedom === 0) this.unstickPlayer();
+      else {
+        // remember a known-good spot so unstick can stay in the hero's own region
+        const ls = this._lastSafe || (this._lastSafe = { x: 0, z: 0, g: null });
+        ls.x = p.pos.x; ls.z = p.pos.z; ls.g = this.dungeon;
+      }
     }
 
     // one-time notice the first time you step into the portal safe zone this floor
@@ -6510,6 +6573,13 @@ export class Game {
     this.camYaw += d * Math.min(1, 2.4 * dt);
   }
 
+  // Allocation-free: is there open sight from the camera spot at `yaw` to the hero?
+  _camClearAt(yaw, target, camDist) {
+    const a = this._occA || (this._occA = { x: 0, z: 0 });
+    a.x = target.x + Math.sin(yaw) * camDist; a.z = target.z + Math.cos(yaw) * camDist;
+    return this.hasLineOfSight(a, target);
+  }
+
   updateCorridorYaw(dt, p) {
     if (this.inTown || this.inTavern) { this._hallway = null; return; }
     const tx = Math.floor(p.pos.x / TILE), tz = Math.floor(p.pos.z / TILE);
@@ -6624,12 +6694,13 @@ export class Game {
     // auto-rotate the camera until they're back in view. Gated to the ground
     // tavern / open town (never upstairs - the corridor cam owns that), and
     // never while manually orbiting, in a scripted scene, or shopping.
-    const occludeOk = ((this.inTavern && !this.inUpstairs) || (this.inTown && !this.inTavern))
+    // 1008: dungeon floors run it too (walls between camera and hero hid the
+    // hero); skipped while the corridor latch owns the yaw so the two never fight.
+    const occludeOk = ((this.inTavern && !this.inUpstairs) || (this.inTown && !this.inTavern) || (!this.inTown && !this.inTavern && !this._hallway))
       && (this._yawManualT || 0) <= 0 && !this._sceneLock && !this._stairScene && !this._downStairScene && this.state === 'playing';
     if (occludeOk) {
-      const clearAt = (yaw) => this.hasLineOfSight({ x: target.x + Math.sin(yaw) * camDist, z: target.z + Math.cos(yaw) * camDist }, target);
-      if (!clearAt(this.camYaw)) {
-        const dir = clearAt(this.camYaw + 0.35) ? 1 : (clearAt(this.camYaw - 0.35) ? -1 : (this._occludeDir || 1));
+      if (!this._camClearAt(this.camYaw, target, camDist)) {
+        const dir = this._camClearAt(this.camYaw + 0.35, target, camDist) ? 1 : (this._camClearAt(this.camYaw - 0.35, target, camDist) ? -1 : (this._occludeDir || 1));
         this._occludeDir = dir;
         this.camYaw += dir * Math.min(1.8 * dt, 0.05); // gentle nudge toward a clear angle
       } else { this._occludeDir = null; }
@@ -8275,7 +8346,7 @@ export class Game {
     }
     const en = this.enemies
       .filter((e) => !e.dead)
-      .map((e) => [e.netId, +e.pos.x.toFixed(2), +e.pos.z.toFixed(2), e.hp]);
+      .map((e) => [e.netId, +e.pos.x.toFixed(2), +e.pos.z.toFixed(2), e.hp, +(e.mesh?.rotation.y || 0).toFixed(2), e.state === 'windup' ? 1 : 0]);
     net.send({ t: 'state', pl, en });
   }
 

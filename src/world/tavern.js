@@ -459,6 +459,9 @@ export function buildTavernInterior() {
   // feet reach into the footwell. Their world slots are collected for the
   // seat-picking AI below so patrons can actually choose to sit here. ----
   const barStoolSlots = [];
+  // Meshes that block walking but are not on a WALL tile (stools, kegs, crate);
+  // turned into world AABBs at the end of the build (TODO 1008).
+  const solidMeshes = [];
   // Seat centre set well PAST the counter's front lip (Obsidian 804, re-fix):
   // a seated body is a capsule ~0.26 in radius, so at +0.12 its FRONT half
   // (~barFrontEdge-0.14) still tucked under the overhang and the counter slab
@@ -478,6 +481,7 @@ export function buildTavernInterior() {
     stoolGrp.add(legs, seat, ring);
     stoolGrp.position.set(sx, 0, stoolZ);
     group.add(stoolGrp);
+    solidMeshes.push(stoolGrp);
     // a seated patron faces -z (toward the counter); feet fall into the footwell
     barStoolSlots.push({ x: sx, z: stoolZ, yaw: Math.PI, seat: 'bar', seatY: 0.64 });
   }
@@ -1007,12 +1011,13 @@ export function buildTavernInterior() {
   // ---- a stack of storage barrels and a crate in the SW corner (clear of the
   // exit lane, which runs down the middle at x=6). ----
   const cornerX = TILE * 1.35, cornerZ = TILE * 6.5;
-  mkKeg(cornerX, cornerZ, 0.36, 0.78, false, 0xe4d4bd);
-  mkKeg(cornerX + 0.8, cornerZ, 0.36, 0.78, false, 0xd6c4a8);
+  solidMeshes.push(mkKeg(cornerX, cornerZ, 0.36, 0.78, false, 0xe4d4bd));
+  solidMeshes.push(mkKeg(cornerX + 0.8, cornerZ, 0.36, 0.78, false, 0xd6c4a8));
   mkKeg(cornerX + 0.4, cornerZ - 0.1, 0.3, 0.62, false, 0xf0e2cc).position.y += 0.78; // one stacked on top
   const crate = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.7, 0.7), plankMat);
   crate.position.set(cornerX + 0.05, 0.35, cornerZ + 0.85);
   group.add(crate);
+  solidMeshes.push(crate);
   // iron banding on the crate
   for (const cy of [-0.22, 0.22]) {
     const band = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.05, 0.72), ironMat);
@@ -1064,6 +1069,7 @@ export function buildTavernInterior() {
       const stool = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.26, 0.5, 8), darkWood);
       stool.position.set(w.x + Math.cos(a) * 1.25, 0.25, w.z + Math.sin(a) * 1.25);
       group.add(stool);
+      solidMeshes.push(stool);
     }
     const mug = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.14, 8),
       new THREE.MeshStandardMaterial({ color: 0xd8b04a, metalness: 0.5, roughness: 0.5 }));
@@ -1771,8 +1777,19 @@ export function buildTavernInterior() {
     }
   }
 
+  // World AABBs for the furniture that sits off the WALL grid. Shrunk 0.04 so
+  // the box hugs the visible body; game.isWalkable rejects points inside.
+  group.updateMatrixWorld(true);
+  const colliders = [];
+  const _bb = new THREE.Box3();
+  for (const m of solidMeshes) {
+    _bb.setFromObject(m);
+    colliders.push({ x0: _bb.min.x + 0.04, x1: _bb.max.x - 0.04, z0: _bb.min.z + 0.04, z1: _bb.max.z - 0.04 });
+  }
+
   return {
     group,
+    colliders,
     doorMeshes: new Map(),
     chestMeshes: [],
     stairsMesh: null,
