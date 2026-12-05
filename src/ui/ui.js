@@ -1826,8 +1826,9 @@ export class UI {
     };
     // Live mic level while settings are open, drawn INSIDE the trigger slider:
     // the fill is your voice, the knob is the cutoff it must cross.
-    setInterval(async () => {
-      if (!this.screens.settings.classList.contains('visible')) return;
+    // armed only while settings are open (a 120ms timer ran all game long) (1033)
+    const meterTick = async () => {
+      if (!this.screens.settings.classList.contains('visible')) { clearInterval(this._meterId); this._meterId = null; return; }
       const { voice } = await import('../net/voice.js');
       const fill = $('voice-level-fill');
       const pttFill = $('ptt-level-fill');
@@ -1847,7 +1848,10 @@ export class UI {
         if (fill) fill.style.width = '0%';
         if (pttFill) pttFill.style.width = '0%';
       }
-    }, 120);
+    };
+    this._startMeter = () => { if (!this._meterId) this._meterId = setInterval(meterTick, 120); };
+    new MutationObserver(() => { if (this.screens.settings.classList.contains('visible')) this._startMeter(); })
+      .observe(this.screens.settings, { attributes: true, attributeFilter: ['class'] });
   }
 
   // While settings are open, run the mic so the trigger meter is live even
