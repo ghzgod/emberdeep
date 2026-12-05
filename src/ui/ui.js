@@ -2829,8 +2829,9 @@ export class UI {
       btn.onclick = async () => {
         const pm = this._flirtPm;
         // The "follow her upstairs" payoff (829): not a reply - take her up.
-        // c.upstairs is the LLM-authored variant of the same invite (853).
-        if (c.followUp || c.upstairs) { this.game.followRosalindUpstairs(); return; }
+        // c.upstairs is NOT a shortcut (1034): it is the player's own forward line,
+        // so it goes through flirtSelect, which lets her answer and invite.
+        if (c.followUp) { this.game.followRosalindUpstairs(); return; }
         // "Buy her a drink" (822): not a reply - kick off the walk-to-bar beat.
         if (c.buyDrink) { this.game.buyRosalindDrink(pm); return; }
         // Dismiss the picker the instant you choose (Obsidian 826/848): her reply
@@ -2839,15 +2840,16 @@ export class UI {
         // hides the picker here and lets the game drive the next reveal. The
         // chosen label rides along so the LLM sees what you actually said (853).
         $('flirt-dialog').classList.add('hidden');
-        this.game.flirtSelect(pm, c.tier, c.label);
+        this.game.flirtSelect(pm, c.tier, c.label, !!c.upstairs);
       };
       list.appendChild(btn);
     }
     // Free-text reply (868): when the LLM is reachable you can just SAY
     // anything - it goes into the conversation history and the LLM writes her
-    // reaction + the next options from your actual words. Hidden while the
-    // LLM is muted/unreachable (the canned banks can't answer free text).
-    if (this.game.llmAvailable?.()) {
+    // reaction + the next options from your actual words. Always shown (1035):
+    // with the LLM muted, a word heuristic scores it and the canned bank by
+    // tier answers.
+    {
       const row = document.createElement('div');
       row.id = 'flirt-free-row';
       row.innerHTML = '<input id="flirt-free" type="text" maxlength="120" placeholder="Or say it in your own words…" autocomplete="off">';
@@ -2857,7 +2859,7 @@ export class UI {
         if (!text) return;
         const pm = this._flirtPm;
         $('flirt-dialog').classList.add('hidden');
-        this.game.flirtSelect(pm, 2, text); // neutral-warm nudge; the LLM reads the words
+        this.game.flirtSelect(pm, 2, text, false, true); // scored from the words (1035)
       };
       input.addEventListener('keydown', (e) => {
         e.stopPropagation(); // don't leak WASD/hotkeys to the game while typing
@@ -2895,6 +2897,7 @@ export class UI {
     }
   }
   closeFlirt() {
+    this.game._abortFlirtStream?.(true);
     $('flirt-dialog').classList.add('hidden');
     this._flirtPm = null;
     this.game._flirtActive = null;

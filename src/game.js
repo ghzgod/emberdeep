@@ -34,7 +34,8 @@ import { UI } from './ui/ui.js';
 import { Tutorial } from './ui/tutorial.js';
 import { learner } from './ai/learner.js';
 import { roaster } from './ai/roaster.js';
-import { llm } from './ai/llm.js';
+import { llm, extractPartialLine } from './ai/llm.js';
+import { classifyFreeText, capFreeScore, scoreToTier } from './ai/freeTextScore.js';
 import { STORIES } from './story.js';
 import { generateTavernInterior, buildTavernInterior, generateTavernUpstairs, buildTavernUpstairsInterior, generateTavernCellar, buildTavernCellarInterior, TAVERN_VOID } from './world/tavern.js';
 import { Wanderer } from './entities/wanderer.js';
@@ -867,6 +868,7 @@ export class Game {
   }
 
   teardownFloor() {
+    this._abortFlirtStream?.(true); // leaving the room ends a streaming reply (1032)
     this.safeZone = null;
     audio.stopFireCrackle(); // hearth loop is tavern-only (717); no-op elsewhere
     if (this._tavernOutside) { this.scene.remove(this._tavernOutside); disposeDeep(this._tavernOutside); this._tavernOutside = null; this._cullTavernOutside = null; } // 852 surround
@@ -2245,7 +2247,7 @@ export class Game {
     (async () => {
       this.ui.floaters?.showThinking(pm);
       const turn = await this._flirtLLMTurn(pm, null);
-      if (this._flirtActive !== pm) return; // player walked off while she "thought"
+      if (turn?.dropped || this._flirtActive !== pm) { this.ui.floaters?.hideThinking(); return; } // player walked off while she "thought"
       let opener;
       if (turn) { opener = turn.line; pm._llmOptions = turn.options; }
       else { pm._llmOptions = null; opener = this._useName(pm, cannedOpener()); }
@@ -2273,6 +2275,9 @@ export class Game {
     } else {
       list = this._flirtChoices(pm, female).filter((c) => !c.buyDrink);
     }
+    // 1034: once the payoff is earned the invite must always be reachable, even
+    // when none of the model's options offers it.
+    if (this._upstairsEarned(pm) && !list.some((c) => c.upstairs)) list.push({ tier: 3, label: 'Maybe we take this somewhere quieter...', upstairs: true });
     if ((pm.affinity || 0) >= 1 && !pm._hadDrink) list.push({ tier: 2, label: '🍺 Buy her a drink at the bar', buyDrink: true });
     // She asked your name? The first option ANSWERS it with the character's
     // actual creation name (885) - no more dodging into unrelated choices.
@@ -2351,7 +2356,7 @@ export class Game {
     // the earned forward move replaces the boldest line once she's smitten
     if (adult && a >= 5 && ex >= 4) {
       const i = choices.findIndex((c) => c.tier === 3);
-      const quiet = { tier: 3, label: 'Maybe we take this somewhere quieter…' };
+      const quiet = { tier: 3, label: 'Maybe we take this somewhere quieter…', upstairs: true };
       if (i >= 0) choices[i] = quiet; else choices.push(quiet);
     }
     // The walk-to-bar beat is offered ONCE - after she's had her drink the
@@ -2361,7 +2366,7 @@ export class Game {
   }
 
   // Apply a chosen reply; returns her reaction + the next choices (or ends).
-  async flirtSelect(pm, tier, playerLabel = null) {
+  async flirtSelect(pm, tier, playerLabel = null, upstairs = false, free = false) {
     const adult = this.settings.adult18;
     const female = this.player.gender === 'female';
     // She's MORE into you than you are into her (Obsidian 807): even a lukewarm
@@ -2371,9 +2376,23 @@ export class Game {
     // easy"). Forward replies nudge her only +1, a lukewarm one holds steady, and
     // a cold shoulder still cools her; combined with the raised smitten threshold
     // (aff>=6) below it now takes ~6 warm exchanges to win her over.
-    pm.affinity = Math.max(-4, Math.min(8, (pm.affinity || 0) + [-2, 0, 1, 1][tier]));
-    pm._flirtEx = (pm._flirtEx || 0) + 1; // exchanges so far - gates the payoff
-    this._romanceSync(pm); // 1033: persist her feelings
+    // Typed free text (1035) is scored locally the instant it is sent (word
+    // heuristic, spam-capped) and the model's own score refines it once her reply
+    // lands; button picks apply their tier at once. One exchange counts once.
+    const applyTier = (t) => {
+      pm.affinity = Math.max(-4, Math.min(8, (pm.affinity || 0) + [-2, 0, 1, 1][t]));
+      pm._flirtEx = (pm._flirtEx || 0) + 1; // exchanges so far - gates the payoff
+      this._romanceSync(pm); // 1033: persist her feelings
+    };
+    let freeKinds = null, freeCapped = false;
+    if (free) {
+      const c = classifyFreeText(playerLabel, adult);
+      const k = capFreeScore(c.score, playerLabel, pm._freeHist || (pm._freeHist = {}));
+      freeKinds = c.kinds; freeCapped = k.capped;
+      tier = scoreToTier(k.score);
+      this._affinityCue(pm, k.score);
+    }
+    applyTier(tier);
     // LLM-FIRST (853): the free LLM writes her reaction AND your next options
     // from the running conversation (the player's actual chosen line goes into
     // the history). The thinking pill covers the round-trip; the canned banks
@@ -2402,6 +2421,25 @@ export class Game {
     }
     let line;
     const turn = await this._flirtLLMTurn(pm, playerLabel);
+    if (turn?.dropped) { this.ui.floaters?.hideThinking(); return { dropped: true }; } // dialog closed / left / superseded (1032)
+    // Refine typed text with the model's read of it (1035): it can move the
+    // exchange between tiers, but never warm a capped (spam) line, and an insult
+    // the heuristic caught stays an insult.
+    if (free && Number.isFinite(turn?.score)) {
+      const local = tier;
+      let mt = scoreToTier(turn.score);
+      if (freeCapped && mt > local) mt = local;
+      if (local === 0) mt = 0;
+      mt = Math.max(local - 1, Math.min(local + 1, mt)); // one tier either way, never a leap
+      if (freeKinds.includes('off-topic') && mt > local) mt = local; // noise stays noise
+      if (mt !== local) {
+        const D = [-2, 0, 1, 1];
+        pm.affinity = Math.max(-4, Math.min(8, (pm.affinity || 0) + D[mt] - D[local]));
+        this._romanceSync(pm);
+        this._affinityCue(pm, mt - local);
+        tier = mt;
+      }
+    }
     if (turn) { line = turn.line; pm._llmOptions = turn.options; }
     else {
       pm._llmOptions = null;
@@ -2421,10 +2459,24 @@ export class Game {
           'I came for the harvest fair years back and never left. Magda took me in. Now I know everyone\'s secrets and keep most of them.',
           'A travelling player, once. The road got lonely, the stage got cold. Here the audience buys me drinks. Better deal.',
         ]);
+      } else if (free && freeKinds && (freeKinds.includes('off-topic') || freeKinds.includes('funny') || (freeKinds.includes('crude') && tier === 0))) {
+        // Typed words the tier banks cannot answer (1035): she reacts in kind.
+        line = this._useName(pm, this._pick(freeKinds.includes('funny') && !freeKinds.includes('rude') ? [
+          '*snorts into her mug* Ha! Terrible. Do another.',
+          'Oh, that is awful. I love it. *grins*',
+          '*laughs, nearly spilling her ale* You are ridiculous, hero.',
+        ] : freeKinds.includes('off-topic') ? [
+          '*blinks* I understood maybe half of that. Try again, love, slower.',
+          'Is that a thing where you come from? Here we talk about ale and trouble.',
+          '*tilts her head* Strange words. Strange you. Go on, I am listening.',
+        ] : [
+          'Mind your mouth, hero. I like bold, not boorish.',
+          '*raises an eyebrow* Is that how you talk to a lady? Try charm.',
+        ]));
       } else {
         // Don't route a non-forward line into the tier-3 upstairs-tease bank:
         // only lines that actually SAY "somewhere quieter" earn that reply.
-        const forwardish = /quieter|upstairs|room|somewhere|all night|take me|your place/i.test(playerLabel || '');
+        const forwardish = upstairs || /quieter|upstairs|room|somewhere|all night|take me|your place/i.test(playerLabel || '');
         const replyTier = tier === 3 && !forwardish ? 2 : tier;
         line = (await this._flirtLLMLine(pm, replyTier, adult, female)) || this._useName(pm, this._flirtReply(pm, replyTier, adult, female));
       }
@@ -2437,8 +2489,11 @@ export class Game {
     // The invite requires the player's line to actually BE the forward move
     // (872): an LLM-generated warm option ("My name's...") maps to tier 3 too,
     // and used to trigger "Follow her upstairs" out of nowhere mid-question.
-    const madeForwardMove = /quieter|upstairs|room|somewhere|all night|take me|your place|kiss/i.test(playerLabel || '');
-    const invitedUpstairs = tier === 3 && madeForwardMove && this._upstairsEarned(pm);
+    const madeForwardMove = /quieter|upstairs|room|somewhere|all night|take me|your place|kiss|tonight|stay with me|spend the night|come home|follow me|bed\b|undress|take you/i.test(playerLabel || '');
+    // 1034: an option the model flagged upstairs:true (or the canned forward
+    // option) invites on its own; plain text still needs a warm tier and words
+    // that actually make the move.
+    const invitedUpstairs = this._upstairsEarned(pm) && (!!upstairs || (tier >= 2 && madeForwardMove));
     if (invitedUpstairs) pm._invitedUpstairs = true;
     // Speak the reply, then reveal the next step ONLY after her bubble shows
     // (Obsidian 848) - end / follow-upstairs / the next choices.
@@ -3280,10 +3335,25 @@ export class Game {
       ? ` You spent ${rom.nights} night${rom.nights === 1 ? '' : 's'} together; the last was about ${rom.lastNightAt ? this._agoText(Date.now() - rom.lastNightAt) : 'a while'} ago.${rom.leftEarly ? ' They slipped out before breakfast, and you tease or scold them for it.' : ''}`
       : '';
     const jealousNote = pm._jealous && !playerLine ? ' You saw the adventurer chatting up other patrons a few minutes ago and you are a little jealous; let it show.' : '';
-    const sys = `You are Rosalind, a tipsy, flirtatious regular at a fantasy tavern, talking with an adventurer${female ? ' (a woman - you are into women)' : ''}. Your mood right now: ${mood} (affinity ${a} on a -4..8 scale).${nightNote}${jealousNote}${pm._knowsName ? ` The adventurer told you their name: ${this.playerName()} - greet and use it naturally.` : ' You do NOT know their name yet.'}${remembers ? ` You remember: ${remembers}.` : ''} ${adult ? '18+ MODE IS ON: be crude, vulgar and explicitly sexual with profanity when your mood is warm.' : 'Keep it suggestive and playful but CLEAN - no profanity or explicit content.'} You do NOT jump to bed with someone you just met - escalate naturally over the conversation. Write ONLY natural pronounceable words (text-to-speech reads your line aloud): NO murmur/interjection sounds at all - no "Hmm", "Mmm", "Hmph", "Pfft", "Tsk", "Ugh" - use real words only. Reply with ONLY a JSON object, no prose:\n{"line":"<your ONE short spoken line, max 22 words, in character>","options":[<EXACTLY 4 objects>{"text":"<a short line the ADVENTURER could say back, max 11 words>","warmth":<integer -2..2, how forward/warm it is>${adult ? ',"upstairs":<true ONLY if this option is you being invited to her room and she is smitten>' : ''}}]}\nThe 4 options MUST be varied and fit THIS moment: one cold/dismissive (warmth -2 or -1), one neutral (0), one warm (1), one bold (2).`;
+    const sys = `You are Rosalind, a tipsy, flirtatious regular at a fantasy tavern, talking with an adventurer${female ? ' (a woman - you are into women)' : ''}. Your mood right now: ${mood} (affinity ${a} on a -4..8 scale).${nightNote}${jealousNote}${pm._knowsName ? ` The adventurer told you their name: ${this.playerName()} - greet and use it naturally.` : ' You do NOT know their name yet.'}${remembers ? ` You remember: ${remembers}.` : ''} ${adult ? '18+ MODE IS ON: be crude, vulgar and explicitly sexual with profanity when your mood is warm.' : 'Keep it suggestive and playful but CLEAN - no profanity or explicit content.'} You do NOT jump to bed with someone you just met - escalate naturally over the conversation. Write ONLY natural pronounceable words (text-to-speech reads your line aloud): NO murmur/interjection sounds at all - no "Hmm", "Mmm", "Hmph", "Pfft", "Tsk", "Ugh" - use real words only. Reply with ONLY a JSON object, no prose:\n{"line":"<your ONE short spoken line, max 22 words, in character>","options":[<EXACTLY 4 objects>{"text":"<a short line the ADVENTURER could say back, max 11 words>","warmth":<integer -2..2, how forward/warm it is>${adult ? ',"upstairs":<true ONLY if this option is you being invited to her room and she is smitten>' : ''}}],"score":<integer -2..2, how warm/forward the adventurer's LAST line was; 0 if they have not spoken yet>}\nThe 4 options MUST be varied and fit THIS moment: one cold/dismissive (warmth -2 or -1), one neutral (0), one warm (1), one bold (2).`;
     const msgs = [{ role: 'system', content: sys }, ...pm._flirtHistory.slice(-8)];
-    const out = await llm.chat(msgs, { timeout: 6000, temperature: 1.05, maxTokens: 240 });
-    if (!out) return null;
+    // Stream (1032): her line grows in the pill over her head as it arrives;
+    // Escape or a click on the pill aborts and the caller falls back to canned.
+    this._abortFlirtStream(true); // a still-running older turn is superseded
+    const ctl = new AbortController();
+    this._flirtStreamCtl = ctl;
+    const onText = (txt) => {
+      if (ctl.signal.aborted) return;
+      const part = extractPartialLine(txt);
+      if (part) this.ui.floaters?.setThinkingText(part, () => this._abortFlirtStream());
+    };
+    const out = await llm.chatStream(msgs, { onText, signal: ctl.signal, timeout: 8000, temperature: 1.05, maxTokens: 260 });
+    if (this._flirtStreamCtl === ctl) this._flirtStreamCtl = null;
+    if (!out || ctl.signal.aborted) {
+      if (playerLine) pm._flirtHistory.pop();
+      // dropped = the conversation itself ended (closed, walked off, left, a newer turn); skipped = she just answers from the canned bank
+      return ctl.drop ? { dropped: true } : null;
+    }
     let obj;
     try { obj = JSON.parse(out.match(/\{[\s\S]*\}/)[0]); } catch { return null; }
     if (!obj || typeof obj.line !== 'string' || !Array.isArray(obj.options) || !obj.options.length) return null;
@@ -3295,7 +3365,30 @@ export class Game {
     if (!options.length) return null;
     pm._flirtHistory.push({ role: 'assistant', content: `Rosalind: ${obj.line}` });
     if (pm._flirtHistory.length > 16) pm._flirtHistory = pm._flirtHistory.slice(-16);
-    return { line: obj.line.slice(0, 180), options };
+    const score = Number.isFinite(Number(obj.score)) ? Math.max(-2, Math.min(2, Math.round(Number(obj.score)))) : null;
+    return { line: obj.line.slice(0, 180), options, score };
+  }
+
+  // Cancel a streaming flirt reply (Escape, pill click, closing the dialog).
+  // drop=true means the conversation is over (no canned reply follows); false is
+  // a skip (Escape or a pill click): the canned bank answers instead.
+  _abortFlirtStream(drop = false) {
+    const c = this._flirtStreamCtl;
+    this._flirtStreamCtl = null;
+    if (c && !c.signal.aborted) {
+      c.drop = drop;
+      c.abort();
+      this.ui.floaters?.hideThinking(); // the half-written line must not linger as a pill
+      return true;
+    }
+    return false;
+  }
+
+  // Subtle affinity cue for a typed line (1035): a small heart or snowflake over
+  // her head; the meter itself moves when the next options open (929c).
+  _affinityCue(pm, delta) {
+    if (!delta || !this.ui.floaters || pm.x == null) return;
+    this.ui.floaters.spawn({ x: pm.x, y: 1.9, z: pm.z }, delta > 0 ? '♥' : '❄', delta > 0 ? 'xp' : 'player-dmg');
   }
 
   async _flirtLLMLine(pm, tier, adult, female) {
@@ -6852,7 +6945,7 @@ export class Game {
       if (this.state === 'shop' && this.input.wasPressed('Escape')) this.closeShop();
       if (this.state === 'quest' && (this.input.wasPressed('Escape') || this.input.wasPressed(this.settings.keybinds.quests))) this.toggleQuestLog();
       if (this.state === 'notices' && (this.input.wasPressed('Escape') || this.input.wasPressed(this.settings.keybinds.interact))) { this.state = 'playing'; this.ui.hideAll(); }
-      if (this._flirtActive && this.input.wasPressed('Escape')) this.ui.closeFlirt();
+      if (this._flirtActive && this.input.wasPressed('Escape') && !this._abortFlirtStream()) this.ui.closeFlirt();
       if (this.state === 'skills' && (this.input.wasPressed('Escape') || this.input.wasPressed(this.settings.keybinds.mastery))) this.toggleSkills();
       if (this.state === 'story' && (this.input.wasPressed('Escape') || this.input.wasPressed('Space') || this.input.wasPressed('Enter'))) {
         this.state = 'playing';
