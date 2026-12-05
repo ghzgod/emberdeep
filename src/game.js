@@ -27,6 +27,7 @@ const ELIXIRS = [
 ];
 import { net } from './net/net.js';
 import * as FloorEvents from './world/floorEvents.js';
+import { blockedBy } from './world/colliders.js';
 import { voice } from './net/voice.js';
 import { ParticleSystem } from './combat/particles.js';
 import { UI } from './ui/ui.js';
@@ -5532,16 +5533,10 @@ export class Game {
       && this._cornerWalkable(x + radius, z - radius)
       && this._cornerWalkable(x - radius, z + radius)
       && this._cornerWalkable(x + radius, z + radius))) return false;
-    // Tavern furniture off the WALL grid (stools, kegs, crate): AABB overlap with
-    // the hero's square footprint. No colliders (dungeon, town, upstairs) = no cost.
-    const cs = this.inTavern ? this.dungeonMeshes?.colliders : null;
-    if (cs) {
-      for (let i = 0; i < cs.length; i++) {
-        const c = cs[i];
-        if (x + radius > c.x0 && x - radius < c.x1 && z + radius > c.z0 && z - radius < c.z1) return false;
-      }
-    }
-    return true;
+    // Solid props off the WALL grid (lamp posts, cart, braziers, sarcophagi,
+    // tavern furniture): oriented-box overlap with the mover's square footprint.
+    const cs = this.dungeonMeshes?.colliders;
+    return !(cs && cs.length && blockedBy(cs, x, z, radius));
   }
 
   _cornerWalkable(cx, cz) {
@@ -5809,6 +5804,10 @@ export class Game {
       if (Math.hypot(b.x - x, b.z - z) > radius) continue;
       b.mesh.removeFromParent();
       b.mesh.traverse?.((o) => o.geometry?.dispose?.());
+      if (b.col) { // a smashed container stops blocking movement
+        const cs = this.dungeonMeshes.colliders, ci = cs ? cs.indexOf(b.col) : -1;
+        if (ci >= 0) cs.splice(ci, 1);
+      }
       const col = b.kind === 'pot' ? 0x8a4b33 : 0x54402c;
       this.particles.burst(b.x, 0.45, b.z, 12, col, { speed: 3.5, life: 0.5, size: 0.12, up: 1 });
       this.addWallMark(b.x, b.z, { color: 0x1c150e, size: 0.42, opacity: 0.3 });

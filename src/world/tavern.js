@@ -3,6 +3,7 @@ import { FLOOR, WALL } from './dungeon.js';
 import { TILE, tileToWorld, buildNpcModel } from './meshbuilder.js';
 import { makeWoodTexture, makePlankTexture, makeHearthStoneTexture, makeTavernSignTexture } from './textures.js';
 import { audio } from '../core/audio.js';
+import { boxCollider } from './colliders.js';
 
 // ---- shared "where's the nearest player" lookup for the tavern's own NPC
 // drivers (Magda's amble, patrons' body-turn) — mirrors meshbuilder.js's
@@ -1777,14 +1778,16 @@ export function buildTavernInterior() {
     }
   }
 
-  // World AABBs for the furniture that sits off the WALL grid. Shrunk 0.04 so
-  // the box hugs the visible body; game.isWalkable rejects points inside.
+  // Footprints for the furniture that sits off the WALL grid (world AABBs as
+  // axis-aligned colliders, see colliders.js). Shrunk 0.04 so the box hugs the
+  // visible body; game.isWalkable rejects points inside.
   group.updateMatrixWorld(true);
   const colliders = [];
   const _bb = new THREE.Box3();
   for (const m of solidMeshes) {
     _bb.setFromObject(m);
-    colliders.push({ x0: _bb.min.x + 0.04, x1: _bb.max.x - 0.04, z0: _bb.min.z + 0.04, z1: _bb.max.z - 0.04 });
+    colliders.push(boxCollider((_bb.min.x + _bb.max.x) / 2, (_bb.min.z + _bb.max.z) / 2,
+      (_bb.max.x - _bb.min.x) / 2 - 0.04, (_bb.max.z - _bb.min.z) / 2 - 0.04));
   }
 
   return {

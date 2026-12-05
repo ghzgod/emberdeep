@@ -4,6 +4,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { FLOOR, WALL, DOOR, PIT, BRIDGE, RUBBLE, CHASM, TOWN_PLAZA_HEIGHT } from './dungeon.js';
 import { makeFloorTexture, makeWallTexture, makeWoodTexture, makeGrassTexture, makeCobbleTexture, makeCobwebTexture, makeBannerTexture, makeGlowTexture, makeRuneTexture, makeExteriorSignTexture, floorRng, jitterAccentHue } from './textures.js';
 import { buildPortal } from './portal.js';
+import { boxCollider, colliderFromObject } from './colliders.js';
 import { buildAnimatedHero } from '../entities/heroModel.js';
 
 // ---------------- Modeled human NPCs ----------------
@@ -926,6 +927,7 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
   const { grid, size } = dungeon;
 
   const town = !!dungeon.town;
+  const colliders = []; // solid props standing inside FLOOR tiles (see colliders.js)
   // Per-floor seed: nudges texture tint / torch hue / prop mix / particle
   // density so floors within the same act read as distinct places, while the
   // act's palette and identity (from `theme`) stay obvious. Deterministic
@@ -1275,7 +1277,7 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
   // buildTownDecor) and dungeon barrels/crates/pots/pews (pushed below) both
   // land here, so game.js's single breakNear() sweep covers either context.
   const breakables = [];
-  if (town) buildTownDecor(group, dungeon, smokePuffs, townGlows, breakables);
+  if (town) buildTownDecor(group, dungeon, smokePuffs, townGlows, breakables, colliders);
 
   // --- Doors ---
   const doorMeshes = new Map();
@@ -1312,6 +1314,7 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
       glass.position.set(w.x, 2.16, w.z);
       freeze(post); freeze(cap);
       group.add(post, cap, glass);
+      colliders.push(boxCollider(w.x, w.z, 0.1, 0.1)); // the post stands on a walkable tile
       torchPositions.push({ x: w.x, y: 2.2, z: w.z, flame: glass });
       // lamp glass glows at night, near-dark by day (basic material, so tint it)
       townGlows.push({ mesh: glass, base: new THREE.Color(0xffc978), kind: 'basic' });
@@ -1893,10 +1896,10 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
   // --- Dungeon decoration: wall-hugging themed props ---
   // (Room-center "rug" rings were removed — their faint ring outline read as a
   //  stray portal ring in every large room. The only ring is the real portal.)
-  if (!town && dungeon.props?.length) buildDungeonProps(group, dungeon, theme, torchPositions, smokePuffs, floorAccent, frng, breakables);
+  if (!town && dungeon.props?.length) buildDungeonProps(group, dungeon, theme, torchPositions, smokePuffs, floorAccent, frng, breakables, colliders);
   // --- Cathedral archetype dressing: pew benches (breakable) + altar ---
   if (!town && dungeon.archetype === 'cathedral' && dungeon.naveRoom) {
-    buildCathedralDressing(group, dungeon, theme, torchPositions, breakables);
+    buildCathedralDressing(group, dungeon, theme, torchPositions, breakables, colliders);
   }
   // atmospheric particles drifting through the dungeon air — kind and motion
   // themed per act (dust/spores/embers/wisps/bubbles), density per floor.
@@ -1959,11 +1962,11 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
   }
 
   return { group, doorMeshes, chestMeshes, stairsMesh, torchPositions, vendorMeshes, portalMesh, returnPortalMesh, smokePuffs, breakables, townGlows,
-    destructibleWalls: destructibleWallStates, theme, floor, wallTex };
+    colliders, destructibleWalls: destructibleWallStates, theme, floor, wallTex };
 }
 
 // ---------------- Embervale decor ----------------
-function buildTownDecor(group, dungeon, smokePuffs, townGlows = [], breakables = []) {
+function buildTownDecor(group, dungeon, smokePuffs, townGlows = [], breakables = [], colliders = []) {
   const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4a3826, roughness: 1 });
   const greens = [0x3f6b34, 0x4a7a3c, 0x57883f, 0x35592c];
 
@@ -2198,7 +2201,9 @@ function buildTownDecor(group, dungeon, smokePuffs, townGlows = [], breakables =
         holder.rotation.y = c.r;
         group.add(holder);
         swapInModel(holder, mesh, ['crate'], ([tpl]) => (tpl ? buildModelMesh(tpl, 0.44) : null));
-        breakables.push({ mesh: holder, x: w.x, z: w.z, kind: 'crate' });
+        const col = boxCollider(w.x, w.z, 0.2, 0.2, c.r); // solid until smashed
+        colliders.push(col);
+        breakables.push({ mesh: holder, x: w.x, z: w.z, kind: 'crate', col });
       } else {
         const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.28, 8, 6), sackMat);
         mesh.scale.y = 0.85;
@@ -2234,13 +2239,18 @@ function buildTownDecor(group, dungeon, smokePuffs, townGlows = [], breakables =
     cart.rotation.y = dungeon.cart.r;
     cart.position.set(w.x, 0, w.z);
     group.add(cart);
+    // Solid: the box-cart's footprint now, refit to the wagon once it loads.
+    const cartBox = colliderFromObject(cart);
+    if (cartBox) colliders.push(cartBox);
     // The MegaKit wagon replaces the box-cart once it loads (Obsidian 832):
-    // same spot/rotation, collision-free decor either way.
+    // same spot/rotation.
     swapInModel(group, cart, ['mkWagon'], ([tpl]) => {
       if (!tpl) return null;
       const node = buildModelMesh(tpl, 1.5);
       node.position.set(w.x, 0, w.z);
       node.rotation.y = dungeon.cart.r;
+      const fit = cartBox && colliderFromObject(node);
+      if (fit) Object.assign(cartBox, fit); // same object the scene's list holds
       return node;
     });
   }
@@ -2253,6 +2263,7 @@ function buildTownDecor(group, dungeon, smokePuffs, townGlows = [], breakables =
     const hrand = () => { hseed = (hseed * 1664525 + 1013904223) >>> 0; return hseed / 0x100000000; };
     for (const h of dungeon.hedges) {
       const w = tileToWorld(h.x, h.y);
+      let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
       for (let i = 0; i < 4; i++) {
         const blob = new THREE.Mesh(blobGeo, new THREE.MeshStandardMaterial({
           color: hedgeGreens[Math.floor(hrand() * hedgeGreens.length)], roughness: 1,
@@ -2266,7 +2277,12 @@ function buildTownDecor(group, dungeon, smokePuffs, townGlows = [], breakables =
         );
         blob.rotation.y = hrand() * Math.PI;
         group.add(blob);
+        // the rotated ellipsoid's ground footprint fits inside its larger radius
+        const fr = r * 1.25 * 0.85;
+        x0 = Math.min(x0, blob.position.x - fr); x1 = Math.max(x1, blob.position.x + fr);
+        z0 = Math.min(z0, blob.position.z - fr); z1 = Math.max(z1, blob.position.z + fr);
       }
+      colliders.push(boxCollider((x0 + x1) / 2, (z0 + z1) / 2, (x1 - x0) / 2, (z1 - z0) / 2));
     }
   }
 
@@ -2717,7 +2733,9 @@ function buildTownDecor(group, dungeon, smokePuffs, townGlows = [], breakables =
     outsideBarrel.position.y = 0.28;
     barrelHolder.add(outsideBarrel);
     swapInModel(barrelHolder, outsideBarrel, ['barrel'], ([tpl]) => (tpl ? buildModelMesh(tpl, 0.6) : null));
-    breakables.push({ mesh: barrelHolder, x: cw.x + barrelHolder.position.x, z: cw.z + barrelHolder.position.z, kind: 'barrel' });
+    const barrelCol = boxCollider(cw.x + barrelHolder.position.x, cw.z + barrelHolder.position.z, 0.24, 0.24);
+    colliders.push(barrelCol);
+    breakables.push({ mesh: barrelHolder, x: barrelCol.x, z: barrelCol.z, kind: 'barrel', col: barrelCol });
     const benchMat = new THREE.MeshStandardMaterial({ color: 0x5a4028, roughness: 0.9 });
     const benchSeat = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.08, 0.3), benchMat);
     benchSeat.position.set(-W * 0.05, 0.32, D / 2 + 0.5);
@@ -2811,7 +2829,7 @@ function buildRoomRugs(group, dungeon, theme) {
 // and an altar (dais + candle flames + a glowing arch window on the far
 // wall) at the far end. Columns/colonnades are just isolated WALL tiles the
 // generator carved, so they render for free through the normal wall mesh.
-function buildCathedralDressing(group, dungeon, theme, torchPositions, breakables) {
+function buildCathedralDressing(group, dungeon, theme, torchPositions, breakables, colliders = []) {
   const woodMat = pooledMat('cathWood', () => new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.85 }));
   const benchSeatGeo = pooledGeo('box:0.9:0.12:0.4', () => new THREE.BoxGeometry(0.9, 0.12, 0.4));
   const benchBackGeo = pooledGeo('box:0.9:0.5:0.08', () => new THREE.BoxGeometry(0.9, 0.5, 0.08));
@@ -2825,7 +2843,9 @@ function buildCathedralDressing(group, dungeon, theme, torchPositions, breakable
     bench.position.set(w.x, 0, w.z);
     bench.rotation.y = p.r;
     group.add(bench);
-    breakables.push({ mesh: bench, x: w.x, z: w.z, kind: 'pew' });
+    const col = colliderFromObject(bench); // solid until smashed
+    if (col) colliders.push(col);
+    breakables.push({ mesh: bench, x: w.x, z: w.z, kind: 'pew', col });
   }
 
   // altar: raised stone dais + a pair of candle flames (registered as real
@@ -2874,7 +2894,7 @@ function buildCathedralDressing(group, dungeon, theme, torchPositions, breakable
 
 // Wall-hugging themed clutter. Braziers/candelabra register as torch lights so
 // they glow and flicker via the game's pooled-light loop.
-function buildDungeonProps(group, dungeon, theme, torchPositions, smokePuffs, floorAccent, frng, breakables) {
+function buildDungeonProps(group, dungeon, theme, torchPositions, smokePuffs, floorAccent, frng, breakables, colliders = []) {
   const SETS = {
     'The Old Halls':      ['barrel', 'crate', 'bones', 'cobweb', 'banner', 'pot'],
     'The Rotting Depths': ['thicket', 'bones', 'pot', 'cobweb', 'barrel', 'skull'],
@@ -2930,10 +2950,18 @@ function buildDungeonProps(group, dungeon, theme, torchPositions, smokePuffs, fl
     } else {
       node.rotation.y = p.r || 0;
     }
+    // Braziers, sarcophagi, barrels and crates are solid (containers until
+    // smashed: breakNear drops their collider); pots and floor litter (bones,
+    // skulls) stay walk-through. Measured before freeze() locks the matrix.
+    let box = null;
+    if (kind === 'brazier' || kind === 'sarcophagus' || kind === 'barrel' || kind === 'crate') {
+      box = colliderFromObject(node);
+      if (box) colliders.push(box);
+    }
     freeze(node); // static prop: never moves after placement (animated flames are children and keep autoUpdate)
     group.add(node);
     // containers can be smashed by attacks that land near them
-    if (kind === 'barrel' || kind === 'crate' || kind === 'pot') breakables.push({ mesh: node, x: px, z: pz, kind });
+    if (kind === 'barrel' || kind === 'crate' || kind === 'pot') breakables.push({ mesh: node, x: px, z: pz, kind, col: box });
   }
 }
 
