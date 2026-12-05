@@ -2801,6 +2801,18 @@ export class Game {
   }
 
   _bedSex(npc, bedC) {
+    // a second go from the post-morning menu: stand both of you up first, since the finished scene still holds the bed pose (1037)
+    if (this._bedScene?.phase === 'post') {
+      this._bedSceneAbort(true);
+      if (this._lyingBed) this._standFromBed();
+      if (this._rosalindInBed && npc?.mesh) {
+        this._rosalindInBed = false;
+        npc.mesh.rotation.order = 'YXZ'; npc.mesh.rotation.set(0, Math.PI, 0);
+        npc.mesh.position.set(bedC.x + 1.0, 0, bedC.z + 1.2);
+        npc.mesh.traverse((o) => { if (o.name === 'BlobShadow') o.visible = true; });
+        npc.x = npc.mesh.position.x; npc.z = npc.mesh.position.z;
+      }
+    }
     // 1037: the on-screen scene; the old cut to black stays as the reduce-motion fallback
     if (!this.settings.reduceMotion && npc?.mesh && this.player?.mesh && this._bedSceneStart) { this._bedSceneStart(npc, bedC); return; }
     const anchor = { x: bedC.x, z: bedC.z };
@@ -6822,7 +6834,7 @@ export class Game {
     // flagged solid for collision (beds are WALL tiles so you can't walk through
     // them). Without this guard the failsafe read that as "embedded in geometry"
     // and ejected the player every second with the 'Freed from the stone' toast.
-    if (this._stuckT >= 1 && p && !p.dead && !this._lyingBed && !this.seatedAt && !this.sittingOnCouch && !this._buyScene && !this._followScene && !this._sceneLock) {
+    if (this._stuckT >= 1 && p && !p.dead && !this._lyingBed && !this.seatedAt && !this.sittingOnCouch && !this._buyScene && !this._danceScene && !this._diceScene && !this._followScene && !this._sceneLock) { // date walks end on a seat inside a collider (1036)
       this._stuckT = 0;
       const embedded = !this.isWalkable(p.pos.x, p.pos.z, 0.25);
       let freedom = 0;
@@ -8243,7 +8255,7 @@ export class Game {
     // Solid NPCs (Obsidian 849): the hero can't walk THROUGH tavern folk - a
     // cheap circle push-out against each patron. Skipped while seated/lying or
     // during scripted beats, whose position pins own the hero.
-    if (this.inTavern && !this.inUpstairs && !this.seatedAt && !this.sittingOnCouch && !this._buyScene && this.state === 'playing') {
+    if (this.inTavern && !this.inUpstairs && !this.seatedAt && !this.sittingOnCouch && !this._buyScene && !this._danceScene && this.state === 'playing') {
       const pp = this.player;
       for (const pmc of (this.dungeonMeshes.patronMeshes || [])) {
         const dx = pp.pos.x - pmc.x, dz = pp.pos.z - pmc.z;
