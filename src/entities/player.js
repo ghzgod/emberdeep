@@ -13,6 +13,9 @@ export function xpForLevel(level) {
 export const LEVEL_CAP = 100;
 // hero body radius for the enemy soft-push (matches enemies.js PLAYER_BODY_RADIUS)
 const PLAYER_RADIUS = 0.32;
+// clearance against walls and props for walking: torso plus cape reaches ~0.40
+// from centre (measured on all three classes), so 0.35 let the cloak sink in
+const BODY_WALL_R = 0.4;
 // Universal dodge tuning: 5 units in 0.35s, 0.25s of i-frames, 1.2s cooldown.
 const DODGE_DIST = 5, DODGE_TIME = 0.35, DODGE_IFRAMES = 0.25, DODGE_CD = 1.2;
 const INPUT_BUFFER = 0.15; // seconds a press may lead the cooldown/animation end
@@ -631,9 +634,9 @@ export class Player {
       this.glideVel.z += (targetZ - this.glideVel.z) * grip;
       const mx = this.glideVel.x * dt;
       const mz = this.glideVel.z * dt;
-      if (mx && game.isWalkable(this.pos.x + mx, this.pos.z, 0.35) && !game.moverBlocks(this.pos.x + mx, this.pos.z, this.pos.x, this.pos.z)) this.pos.x += mx;
+      if (mx && game.isWalkable(this.pos.x + mx, this.pos.z, BODY_WALL_R) && !game.moverBlocks(this.pos.x + mx, this.pos.z, this.pos.x, this.pos.z)) this.pos.x += mx;
       else if (mx) this.glideVel.x = 0; // scrub speed on a wall instead of grinding
-      if (mz && game.isWalkable(this.pos.x, this.pos.z + mz, 0.35) && !game.moverBlocks(this.pos.x, this.pos.z + mz, this.pos.x, this.pos.z)) this.pos.z += mz;
+      if (mz && game.isWalkable(this.pos.x, this.pos.z + mz, BODY_WALL_R) && !game.moverBlocks(this.pos.x, this.pos.z + mz, this.pos.x, this.pos.z)) this.pos.z += mz;
       else if (mz) this.glideVel.z = 0;
     } else {
       // normal movement
@@ -641,8 +644,8 @@ export class Player {
       const mx = this.moveDir.x * spd * dt;
       const mz = this.moveDir.z * spd * dt;
       // 943: also refuse a step that would push into a moving NPC (the barkeep)
-      if (mx && game.isWalkable(this.pos.x + mx, this.pos.z, 0.35) && !game.moverBlocks(this.pos.x + mx, this.pos.z, this.pos.x, this.pos.z)) this.pos.x += mx;
-      if (mz && game.isWalkable(this.pos.x, this.pos.z + mz, 0.35) && !game.moverBlocks(this.pos.x, this.pos.z + mz, this.pos.x, this.pos.z)) this.pos.z += mz;
+      if (mx && game.isWalkable(this.pos.x + mx, this.pos.z, BODY_WALL_R) && !game.moverBlocks(this.pos.x + mx, this.pos.z, this.pos.x, this.pos.z)) this.pos.x += mx;
+      if (mz && game.isWalkable(this.pos.x, this.pos.z + mz, BODY_WALL_R) && !game.moverBlocks(this.pos.x, this.pos.z + mz, this.pos.x, this.pos.z)) this.pos.z += mz;
 
       // footsteps
       if (mx || mz) {

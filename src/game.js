@@ -5853,7 +5853,7 @@ export class Game {
     if (!this.inTavern) return false;
     const bp = this.dungeonMeshes?.barkeepPos;
     if (!bp) return false;
-    const R = 0.62; // Magda's body radius
+    const R = 0.82; // Magda's body plus the hero's (both ~0.40 with cape or apron)
     const dNew = Math.hypot(nx - bp.x, nz - bp.z);
     if (dNew >= R) return false;
     return dNew < Math.hypot(curX - bp.x, curZ - bp.z); // only block moving closer
@@ -8555,10 +8555,14 @@ export class Game {
       for (const pmc of (this.dungeonMeshes.patronMeshes || [])) {
         const dx = pp.pos.x - pmc.x, dz = pp.pos.z - pmc.z;
         const d = Math.hypot(dx, dz);
-        if (d >= 0.6) continue;
+        // Body to body: torso plus cape reaches ~0.40 from centre on every hero
+        // class and on the patrons (measured from the skinned vertices), so 0.6
+        // let the cloak sink ~0.2 into whoever you stood beside.
+        const SEP = 0.82;
+        if (d >= SEP) continue;
         // unit push direction; if exactly overlapping, default to south
         const ux = d > 0.001 ? dx / d : 0, uz = d > 0.001 ? dz / d : 1;
-        const push = 0.6 - d;
+        const push = SEP - d;
         pp.pos.x += ux * push; pp.pos.z += uz * push;
       }
     }
