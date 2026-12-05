@@ -1349,6 +1349,7 @@ body.touch-mode #interact-multi { bottom: 44px; }
 .inspect-slot .is-txt { display: flex; flex-direction: column; }
 .inspect-slot .is-txt small { color: var(--muted); font-size: 11px; }
 .inspect-slot .is-empty { text-transform: capitalize; }
+.inspect-slot .is-txt small.is-set { display: block; color: var(--gold); }
 .inspect-slot.rarity-uncommon { border-color: var(--r-uncommon); box-shadow: 0 0 4px rgba(30,255,0,0.2); }
 .inspect-slot.rarity-rare { border-color: var(--r-rare); box-shadow: 0 0 4px rgba(0,112,221,0.25); }
 .inspect-slot.rarity-epic { border-color: var(--r-epic); box-shadow: 0 0 5px rgba(163,53,238,0.3); }

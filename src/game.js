@@ -36,6 +36,7 @@ import { TouchControls, isTouchDevice } from './core/touch.js';
 
 // Five acts × ten floors; the Dungeon Lord waits on floor 50. Beyond lies the endless abyss.
 const MAX_FLOOR = 50;
+const HITSTOP_SCALE = 0.05; // world dt multiplier while a hit-stop is active
 const ROMAN = [null, 'I', 'II', 'III', 'IV', 'V'];
 
 // Gear glow without a PointLight: adding/removing a light changes the scene
@@ -207,7 +208,7 @@ export class Game {
         // (782) and the flirty tavern NPC's sexual lines (783). With it off,
         // rude NPCs are still dismissive but clean.
         adult18: false,
-        keybinds: { interact: 'KeyF', potion: 'KeyR', talk: 'KeyV', inventory: 'Tab', quests: 'KeyJ', mastery: 'KeyK' } },
+        keybinds: { interact: 'KeyF', potion: 'KeyR', talk: 'KeyV', inventory: 'Tab', quests: 'KeyJ', mastery: 'KeyK', dodge: 'Space' } },
       savedSettings || {}
     );
     // first-ever visit: run the dialogue-forward auto-balance so the mix is
@@ -230,7 +231,7 @@ export class Game {
       this.settings.batterySaver = true;
     }
     // ensure keybinds exist on older saves
-    this.settings.keybinds = Object.assign({ interact: 'KeyF', potion: 'KeyR', talk: 'KeyV', inventory: 'Tab', quests: 'KeyJ', mastery: 'KeyK' }, this.settings.keybinds || {});
+    this.settings.keybinds = Object.assign({ interact: 'KeyF', potion: 'KeyR', talk: 'KeyV', inventory: 'Tab', quests: 'KeyJ', mastery: 'KeyK', dodge: 'Space' }, this.settings.keybinds || {});
     // restore the last camera zoom (clamped in case of a hand-edited value)
     this.camZoom = Math.min(1.5, Math.max(0.12, this.settings.camZoom || 1));
     // one-time migration: settings saved before push-to-talk became the
@@ -305,6 +306,7 @@ export class Game {
     this.dungeonMeshes = null;
     this.floor = 1;
     this.kills = 0;
+    this._hitStopUntil = 0; // performance.now() deadline of the current hit-stop
     this.deaths = 0;
     this.bossDefeated = false;
     this.actsCleared = 0;
@@ -4941,7 +4943,7 @@ export class Game {
     const out = {};
     for (const slot of ['weapon', 'helmet', 'chest', 'legs', 'hands', 'trinket', 'offhand']) {
       const it = this.player.equipped[slot];
-      out[slot] = it ? { icon: it.icon, name: it.name, rarity: it.rarity, slot: it.slot, stats: it.stats, affinity: it.affinity || null } : null;
+      out[slot] = it ? { icon: it.icon, name: it.name, rarity: it.rarity, slot: it.slot, stats: it.stats, affinity: it.affinity || null, affixes: it.affixes || null, setId: it.setId || null } : null;
     }
     return out;
   }
@@ -5474,6 +5476,17 @@ export class Game {
     return Object.keys(out).length ? out : undefined;
   }
 
+  // World time-scale dip for impact weight. Longest request wins. Skipped in
+  // co-op (a local freeze would desync feel against the host tick) and when the
+  // OS asks for reduced motion.
+  hitStop(ms) {
+    if (net.active) return;
+    if (this._reduceMotionMQ === undefined) this._reduceMotionMQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    if (this.settings.reduceMotion || this._reduceMotionMQ?.matches) return;
+    const until = performance.now() + ms;
+    if (until > this._hitStopUntil) this._hitStopUntil = until;
+  }
+
   damageEnemy(e, amount, opts = {}) {
     if (e.dead) return;
     this._lastCombatT = performance.now(); // learner trains only near real combat
@@ -5486,6 +5499,7 @@ export class Game {
       dmg = Math.max(1, Math.round(dmg));
       e.hitFlash = 0.12;
       this.hitSparks(e.pos, crit, opts);
+      if (crit) this.hitStop(45);
       this.ui.floaters.spawn(e.pos, `${dmg}`, crit ? 'crit' : '');
       if (!opts.silent && e.def) audio.play(e.def.sounds.hurt, { pos: e.pos, volume: 0.7, throttleMs: 90 });
       net.send({ t: 'dmg', ei: e.netId, a: dmg, kb: opts.knockback || 0, st: opts.status || null });
@@ -5499,6 +5513,8 @@ export class Game {
     }
     dmg = Math.max(1, Math.round(dmg));
     e.hp -= dmg;
+    // crits and big bites out of elites/bosses land with a short freeze
+    if (crit || (!opts.dot && (e.elite || e.isBoss || e.miniboss) && e.maxHp > 0 && dmg >= e.maxHp * 0.1)) this.hitStop(45);
     if (!opts.noFlash) {
       e.hitFlash = 0.12;
       this.hitSparks(e.pos, crit, opts);
@@ -5573,6 +5589,7 @@ export class Game {
 
   killEnemy(e) {
     e.dead = true;
+    if (e.elite || e.isBoss || e.miniboss) this.hitStop(70);
     this.kills++;
     this.floorKills++;
     // Event-driven learning (Obsidian 724): one quick training burst per
@@ -5712,9 +5729,9 @@ export class Game {
     // drop it meaningfully, and ANY kill has a ~0.001% shot at one. Act boss
     // legendaries carry a 12% perfect-roll shot (~4.2% of boss kills).
     if ((opts.isBoss && Math.random() < 0.35) || (opts.miniboss && Math.random() < 0.05)) {
-      this.loot.dropGear(x + 0.8, z - 0.5, dropLegendary(this.floor, opts.isBoss ? { perfectChance: 0.12 } : {}));
+      this.loot.dropGear(x + 0.8, z - 0.5, dropLegendary(this.floor, opts.isBoss ? { perfectChance: 0.12, classId: this.player.classId } : { classId: this.player.classId }));
     } else if (!opts.isBoss && !opts.miniboss && Math.random() < 0.00001) {
-      this.loot.dropGear(x + 0.8, z - 0.5, dropLegendary(this.floor));
+      this.loot.dropGear(x + 0.8, z - 0.5, dropLegendary(this.floor, { classId: this.player.classId }));
     }
     // very rare bag drop: +3 inventory slots
     if (Math.random() < (opts.isBoss ? 0.5 : opts.miniboss ? 0.08 : 0.012)) {
@@ -6407,6 +6424,7 @@ export class Game {
       if (input.wasPressed('Digit2')) p.tryAbility(1, this);
       if (input.wasPressed('Digit3')) p.tryAbility(2, this);
       if (input.wasPressed('Digit4')) p.tryAbility(3, this);
+      if (!sceneLocked && input.wasPressed(this.settings.keybinds.dodge)) p.tryDodge(this);
     }
     // (In town, attack input is simply ignored — no weapons drawn, no message.)
     if (input.wasPressed(this.settings.keybinds.potion)) p.drinkPotion(this);
@@ -6429,7 +6447,9 @@ export class Game {
     if (input.wasPressed('Escape')) { this.togglePause(true); return; }
 
     // ---- systems ----
-    p.update(dt, this);
+    // hit-stop dips only the world sim (wdt); camera, UI, audio and the HUD keep real dt
+    const wdt = performance.now() < this._hitStopUntil ? dt * HITSTOP_SCALE : dt;
+    p.update(wdt, this);
     // anti-cheat: impossible leveling (10+ levels within 5s can't come from kills)
     if (this._lastSeenLevel === undefined) this._lastSeenLevel = p.level;
     if (p.level > this._lastSeenLevel) {
@@ -6443,7 +6463,7 @@ export class Game {
     if (net.active && !net.isHost) {
       this.updateGuestMirrors(dt);   // host runs the real enemy AI
     } else {
-      for (const e of this.enemies) e.update(dt, this);
+      for (const e of this.enemies) e.update(wdt, this);
     }
     {
       // in-place compaction, only when something actually died
@@ -6457,12 +6477,12 @@ export class Game {
       }
     }
     this.updateBossMusic();
-    this.animateAuras(dt);
-    this.projectiles.update(dt, this);
-    this.loot.update(dt, this);
-    this.particles.update(dt);
-    this.updateZones(dt);
-    this.updateTraps(dt);
+    this.animateAuras(wdt);
+    this.projectiles.update(wdt, this);
+    this.loot.update(wdt, this);
+    this.particles.update(wdt);
+    this.updateZones(wdt);
+    this.updateTraps(wdt);
     this.updateDoors();
     this.updateChests();
     this.updateStairs(dt);

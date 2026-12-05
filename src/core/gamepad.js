@@ -9,7 +9,6 @@ import { Vector3 } from 'three';
 const B_A = 0, B_B = 1, B_X = 2, B_Y = 3, B_LB = 4, B_RB = 5, B_LT = 6, B_RT = 7;
 const B_BACK = 8, B_START = 9, B_UP = 12, B_DOWN = 13, B_LEFT = 14, B_RIGHT = 15;
 const DEADZONE = 0.2;
-const DODGE_RE = /dodge|roll|dash|charge|blink|leap/;
 // .inv-slot are plain divs with click handlers; the rest is native controls
 const NAV_SEL = 'button, [role="button"], a[href], select, [tabindex]:not([tabindex="-1"]), .inv-slot';
 const HUD_SEL = '#hud, #hotbar, #touch-ui, #minimap';
@@ -148,14 +147,7 @@ export class GamepadInput {
     if (this._edge(B_LB)) this._press('Digit3');
     if (this._edge(B_RB)) this._press('Digit4');
     if (this._edge(B_A)) this._press(kb.interact);
-    if (this._edge(B_B)) {
-      // dodge is a class ability, not a global action: fire the slot that holds one
-      const abs = p.classDef.abilities;
-      for (let s = 0; s < 4; s++) {
-        const ab = abs[p.abilityOrder[s]];
-        if (ab && DODGE_RE.test(ab.id)) { this._press(`Digit${s + 1}`); break; }
-      }
-    }
+    if (this._edge(B_B)) this._press(kb.dodge); // universal dodge (Space by default)
     if (this._edge(B_UP)) this._press(kb.potion);
     if (this._edge(B_LEFT)) this._press(kb.quests);
     if (this._edge(B_RIGHT)) this._press(kb.mastery);

@@ -16,6 +16,8 @@ export class Input {
       this.keys.add(e.code);
       this.pressed.add(e.code);
       if (e.code === 'Tab') e.preventDefault();
+      // Space is the dodge key: stop page scroll unless a form control owns it
+      if (e.code === 'Space' && !/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(e.target.tagName || '') && !e.target.isContentEditable) e.preventDefault();
     });
     window.addEventListener('keyup', (e) => this.keys.delete(e.code));
     // A missed mouseup (window blur, pointer canceled, synthetic event streams)

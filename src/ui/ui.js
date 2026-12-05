@@ -1708,7 +1708,7 @@ export class UI {
     const wrap = $('keybinds');
     if (!wrap) return;
     const binds = this.game.settings.keybinds;
-    const labels = { interact: 'Interact', potion: 'Drink Potion', talk: 'Push-to-Talk', inventory: 'Inventory', quests: 'Quest Log', mastery: 'Mastery' };
+    const labels = { interact: 'Interact', potion: 'Drink Potion', talk: 'Push-to-Talk', inventory: 'Inventory', quests: 'Quest Log', mastery: 'Mastery', dodge: 'Dodge' };
     wrap.innerHTML = '';
     for (const [action, label] of Object.entries(labels)) {
       const row = document.createElement('div');
@@ -2558,8 +2558,11 @@ export class UI {
       el.className = `inspect-slot ${it ? 'rarity-' + it.rarity : 'empty'}`;
       if (it) {
         any = true;
-        const stats = Object.entries(it.stats || {}).map(([k, v]) => statLabel(k, v)).join(' · ');
-        el.innerHTML = `<span class="is-icon">${it.icon}</span><div class="is-txt"><span class="tt-${it.rarity}">${it.name}</span><small>${stats || slot}</small></div>`;
+        // base stats + affixes merged, so a friend's gear reads the same as your own tooltip
+        const stats = Object.entries(itemStatTotals(it)).map(([k, v]) => statLabel(k, v)).join(' · ');
+        const sid = validSetId(it);
+        const setTag = sid ? `<small class="is-set">${ITEM_SETS[sid].name}</small>` : '';
+        el.innerHTML = `<span class="is-icon">${it.icon}</span><div class="is-txt"><span class="tt-${it.rarity}">${it.name}</span><small>${stats || slot}</small>${setTag}</div>`;
       } else {
         el.innerHTML = `<span class="is-icon">·</span><div class="is-txt"><small class="is-empty">${slot} — empty</small></div>`;
       }

@@ -11,6 +11,9 @@ export function xpForLevel(level) {
 export const LEVEL_CAP = 100;
 // hero body radius for the enemy soft-push (matches enemies.js PLAYER_BODY_RADIUS)
 const PLAYER_RADIUS = 0.32;
+// Universal dodge tuning: 5 units in 0.35s, 0.25s of i-frames, 1.2s cooldown.
+const DODGE_DIST = 5, DODGE_TIME = 0.35, DODGE_IFRAMES = 0.25, DODGE_CD = 1.2;
+const INPUT_BUFFER = 0.15; // seconds a press may lead the cooldown/animation end
 
 // Gear stat keys recompute() actually understands; anything else on a loaded
 // item is ignored so a hand-edited save can't inject bogus stats.
@@ -46,6 +49,8 @@ export class Player {
     this.whirl = null;        // sustained whirlwind state: { t, tick, tickT, radius, perTick, knockback }
     this.glideVel = { x: 0, z: 0 }; // carried momentum used only while whirling (ice movement)
     this.attackCd = 0;
+    this.dodgeCd = 0;         // universal dodge (Space) cooldown
+    this._buf = null;         // one buffered action: { kind, slot, t } (see _buffer)
     this.abilityCds = [0, 0, 0, 0];
     this.abilityCdMax = [0, 0, 0, 0]; // actual (post-reduction) cooldown, for the UI wheel
     // Hotbar slot -> ability index. Cooldowns above stay indexed by ABILITY,
@@ -353,7 +358,8 @@ export class Player {
   }
 
   tryBasicAttack(game) {
-    if (this.attackCd > 0 || this.dead) return;
+    if (this.dead) return;
+    if (this.attackCd > 0) { if (this.attackCd <= INPUT_BUFFER) this._buffer('basic', 0); return; }
     const basic = this.classDef.basic;
     const basicCost = basic.basicCost || 0;
     if (this.resource < basicCost) {
@@ -392,6 +398,44 @@ export class Player {
     }
   }
 
+  // Universal dodge (Space / pad B): the ranger roll's startDash movement (same
+  // walkability + moverBlocks checks) with a shorter i-frame window. A pure
+  // cooldown, no resource cost, so casters with an empty pool can still roll.
+  tryDodge(game) {
+    if (this.dead || game.inTown) return;
+    const wait = Math.max(this.dodgeCd, this.dash ? this.dash.t : 0);
+    if (wait > 0) { if (wait <= INPUT_BUFFER) this._buffer('dodge', 0); return; }
+    this.dodgeCd = DODGE_CD;
+    this.startDash(DODGE_DIST / DODGE_TIME, DODGE_TIME);
+    this.invulnTimer = Math.max(this.invulnTimer, DODGE_IFRAMES);
+    this.faceAimTimer = 0;
+    audio.play('dodge_roll');
+  }
+
+  // Input buffer: a press that lands within INPUT_BUFFER seconds of the action
+  // becoming legal is queued (one slot, newest wins) and fired from update().
+  _buffer(kind, slot) {
+    const b = this._buf || (this._buf = { kind: '', slot: 0, t: 0 });
+    b.kind = kind; b.slot = slot; b.t = INPUT_BUFFER;
+  }
+
+  _runBuffer(dt, game) {
+    const b = this._buf;
+    if (!b || !b.kind) return;
+    b.t -= dt;
+    if (b.t <= 0) { b.kind = ''; return; }
+    let wait;
+    if (b.kind === 'basic') wait = this.attackCd;
+    else if (b.kind === 'dodge') wait = Math.max(this.dodgeCd, this.dash ? this.dash.t : 0);
+    else wait = this.abilityCds[this.abilityOrder[b.slot]] || 0;
+    if (wait > 0) return;
+    const kind = b.kind, slot = b.slot;
+    b.kind = '';
+    if (kind === 'basic') this.tryBasicAttack(game);
+    else if (kind === 'dodge') this.tryDodge(game);
+    else this.tryAbility(slot, game);
+  }
+
   // `slot` is the hotbar position (0-3, what keybinds/clicks fire); it maps
   // through abilityOrder to the actual ability index, so a re-slotted
   // ability keeps its own cooldown instead of inheriting the slot's.
@@ -400,7 +444,8 @@ export class Player {
     if (this.dead) return;
     const index = this.abilityOrder[slot];
     const ab = this.classDef.abilities[index];
-    if (!ab || this.abilityCds[index] > 0) return;
+    if (!ab) return;
+    if (this.abilityCds[index] > 0) { if (this.abilityCds[index] <= INPUT_BUFFER) this._buffer('ability', slot); return; }
     // Cost scales with the pool (maxResource grows +6/level) so casts-per-full-bar
     // stays constant at every level. With flat costs, regen growth alone crossed
     // the ability-only drain rate around level 18 (knight) / 10 (ranger) and the
@@ -437,12 +482,15 @@ export class Player {
 
     // timers
     this.attackCd = Math.max(0, this.attackCd - dt);
+    this.dodgeCd = Math.max(0, this.dodgeCd - dt);
     this.invulnTimer = Math.max(0, this.invulnTimer - dt);
     this.spinTimer = Math.max(0, this.spinTimer - dt);
     this.attackAnim = Math.max(0, this.attackAnim - dt);
     for (let i = 0; i < 4; i++) this.abilityCds[i] = Math.max(0, this.abilityCds[i] - dt);
     this.buffs = this.buffs.filter((b) => (b.t -= dt) > 0);
     this.statuses = this.statuses.filter((s) => (s.t -= dt) > 0);
+
+    this._runBuffer(dt, game);
 
     // resource regen
     this.resource = Math.min(this.maxResource, this.resource + this.resourceRegen * dt);
