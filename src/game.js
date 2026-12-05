@@ -325,6 +325,9 @@ export class Game {
     this._winBlurred = !document.hasFocus();
     window.addEventListener('blur', () => { this._winBlurred = true; });
     window.addEventListener('focus', () => { this._winBlurred = false; });
+    // webviews that never fire focus would leave menus at the unfocused rate;
+    // any real input proves the window is being used (1033)
+    for (const ev of ['pointerdown', 'keydown', 'touchstart']) window.addEventListener(ev, () => { this._winBlurred = false; }, { capture: true, passive: true });
     document.addEventListener('visibilitychange', () => { if (document.hidden) failsafeStopMovement(); });
 
     // Flush an up-to-date save (incl. exact position) right before the page
@@ -6793,7 +6796,7 @@ export class Game {
     // Unfocused window (1033): the game is on screen but nobody is driving it,
     // so while idle (or in a frozen menu) draw 1 frame in 6; the sim keeps its
     // normal tick. Online play keeps the full rate so remote players stay smooth.
-    const bgSkip = this._winBlurred && !net.active && (this.state !== 'playing' || idleEligible) ? 6 : 0;
+    const bgSkip = this._winBlurred && !net.active && (this.state === 'title' || FROZEN_MENU_STATES.has(this.state) || (this.state === 'playing' && idleEligible)) ? 6 : 0;
     const skipMod = bgSkip || (this._idleT > 12 ? 3
       : this._idleT > 3 ? 2
         : (this.settings.batterySaver && this.state === 'playing') ? 2 : 0);
