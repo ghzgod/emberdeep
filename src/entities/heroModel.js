@@ -82,7 +82,59 @@ export function tintHoodedHeadMap(srcTex, skinHex, rarityHex) {
   if (!t) return null;
   t = tintAtlasTile(t, 1, 2, rarityHex) || t;
   t = tintAtlasTile(t, 1, 3, rarityHex) || t;
+  // the hood's inner lining (remapped onto this tile by shadeHoodedHead): a
+  // deep shade of the same cloth, so the face sits back inside the hood
+  const dark = (((rarityHex >> 16) & 255) * 0.35) << 16 | (((rarityHex >> 8) & 255) * 0.35) << 8 | ((rarityHex & 255) * 0.35);
+  t = tintAtlasTile(t, HOOD_LINING_TILE[0], HOOD_LINING_TILE[1], dark) || t;
   return t;
+}
+
+// Rogue_Head_Hooded as authored reads like a cut-out: the inside of the hood
+// opening uses the same lit cloth as the outside, so the face looks pasted on
+// a flat hole, and the brow ridges stand proud of the brim (the right one
+// notches into it), floating over the hood instead of sitting under it. This
+// returns a non-indexed copy (skin attributes kept, so the ranger's skinned
+// head works too) where (a) every lining triangle of the front opening (hood
+// trim tile 1,3, front half)
+// samples the near-black hood-shadow tile instead, and (b) the brows (tiles
+// 1,0 and 1,1) are flattened toward their lower edge, drawn in a little and
+// set back, so they tuck under the brim. Coordinates are the asset's bind
+// pose (head spans y 1.20..2.25, face toward +z). Cached per source geometry:
+// skeleton clones share one geometry, so every hero reuses the same result.
+const HOOD_LINING_TILE = [2, 1];
+const HOOD_LINING_UV = [(HOOD_LINING_TILE[0] + 0.35) / 8, (HOOD_LINING_TILE[1] + 0.25) / 8];
+const BROW_BASE_Y = 1.65;
+const _hoodShaded = new WeakMap();
+export function shadeHoodedHead(srcGeo) {
+  if (!srcGeo) return srcGeo;
+  const cached = _hoodShaded.get(srcGeo);
+  if (cached) return cached;
+  const geo = srcGeo.index ? srcGeo.toNonIndexed() : srcGeo.clone();
+  const pos = geo.getAttribute('position'), uv = geo.getAttribute('uv');
+  if (!pos || !uv) return srcGeo;
+  for (let t = 0; t < pos.count; t += 3) {
+    const tu = (uv.getX(t) + uv.getX(t + 1) + uv.getX(t + 2)) / 3;
+    const tv = (uv.getY(t) + uv.getY(t + 1) + uv.getY(t + 2)) / 3;
+    const col = Math.floor(tu * 8), row = Math.floor(tv * 8);
+    if (col === 1 && row === 3) {
+      // the trim tile's front band IS the opening's lining (the outer hood
+      // is tile 1,2); its back band is the hem, which stays cloth
+      const cz = (pos.getZ(t) + pos.getZ(t + 1) + pos.getZ(t + 2)) / 3;
+      if (cz < 0.1) continue;
+      for (let k = 0; k < 3; k++) uv.setXY(t + k, HOOD_LINING_UV[0], HOOD_LINING_UV[1]);
+    } else if (col === 1 && (row === 0 || row === 1)) {
+      for (let k = 0; k < 3; k++) {
+        const i = t + k;
+        pos.setXYZ(i, pos.getX(i) * 0.9, BROW_BASE_Y + (pos.getY(i) - BROW_BASE_Y) * 0.6, pos.getZ(i) - 0.012);
+      }
+    }
+  }
+  uv.needsUpdate = true;
+  pos.needsUpdate = true;
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+  _hoodShaded.set(srcGeo, geo);
+  return geo;
 }
 
 // Roughly how much of a held weapon's length (measured outward from the
@@ -225,7 +277,7 @@ export async function preloadHeroModels(onProgress) {
     const gltf = await loader.loadAsync(import.meta.env.BASE_URL + 'models/Rogue_Hooded.glb');
     let found = null;
     gltf.scene.traverse((o) => { if (!found && o.isMesh && /Rogue_Head_Hooded/i.test(o.name)) found = o; });
-    if (found) { mageHoodedHeadGeo = found.geometry; mageHoodedHeadMat = found.material; }
+    if (found) { mageHoodedHeadGeo = shadeHoodedHead(found.geometry); mageHoodedHeadMat = found.material; }
     else console.warn('Rogue_Hooded.glb loaded but no Rogue_Head_Hooded mesh found; mage keeps its pointy hat.');
   } catch (err) {
     console.warn('Hooded head asset failed to load; the mage will keep its baked pointy hat.', err);
@@ -1361,7 +1413,10 @@ export function buildAnimatedHero(classId, name = '', opts = {}) {
   // which is KayKit's proper Mage_Hat/Knight_Helmet mesh: default OFF, shown
   // only when a helmet is actually equipped. The ranger has no baked hat
   // asset of its own, so its "equipped helmet" look stays the hood toggle.
-  if (hoodedHead) mesh.userData.hood = splitRogueHood(hoodedHead);
+  if (hoodedHead) {
+    hoodedHead.geometry = shadeHoodedHead(hoodedHead.geometry); // shadowed lining, brows under the brim
+    mesh.userData.hood = splitRogueHood(hoodedHead);
+  }
   mesh.userData.bakedHat = bakedHat;
   // Record where the top of the VISIBLE head sits in the model's local space so
   // updateHeroGear can seat a helmet on the crown. Each class model is a
