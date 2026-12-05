@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { clone as skeletonClone } from 'three/examples/jsm/utils/SkeletonUtils.js';
 
 // KayKit Adventurers (CC0) animated hero models with per-class animation maps.
@@ -17,10 +18,10 @@ const MODEL_FILES = {
   // the skin/hair tint step.
   barbarian: 'models/Barbarian.glb',
   villager: 'models/Rogue.glb',
-  cleric: 'models/TownCleric.gltf',
-  monk: 'models/TownMonk.gltf',
-  scout: 'models/TownScout.gltf',
-  drifter: 'models/TownDrifter.gltf',
+  cleric: 'models/TownCleric.glb',
+  monk: 'models/TownMonk.glb',
+  scout: 'models/TownScout.glb',
+  drifter: 'models/TownDrifter.glb',
 };
 
 // Only the original KayKit rigs share the 8x8 palette-atlas layout that
@@ -145,6 +146,7 @@ export function splitWeaponMesh(mesh) {
 
 export async function preloadHeroModels(onProgress) {
   const loader = new GLTFLoader();
+  loader.setMeshoptDecoder(MeshoptDecoder);
   const entries = Object.entries(MODEL_FILES);
   let done = 0;
   await Promise.all(entries.map(async ([classId, file]) => {
