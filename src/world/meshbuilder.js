@@ -586,7 +586,7 @@ function dressDungeonArchitecture(group, dungeon, theme, floor, ctx) {
       const placements = torchPositions.map((tp, i) => ({ x: tp.x, y: (tp.y ?? 2) - 0.4, z: tp.z, ry: cellSeed(floor, i, 0, 7) * Math.PI * 2, sx: s, sy: s, sz: s }));
       if (placements.length) {
         group.add(buildArchInstances(tintTemplate(torchT, wallColor, 0.15), placements));
-        for (const sc of sconceMeshes) { group.remove(sc); sc.geometry?.dispose?.(); }
+        for (const sc of sconceMeshes) { group.remove(sc); if (!sc.geometry?.userData?.shared) sc.geometry?.dispose?.(); sc.dispose?.(); }
       }
     }
 
@@ -729,7 +729,7 @@ export function setWallCellStage(dungeonMeshes, dungeon, x, y, stage) {
     if (Array.isArray(dungeonMeshes.torchPositions)) {
       for (let i = dungeonMeshes.torchPositions.length - 1; i >= 0; i--) {
         const t = dungeonMeshes.torchPositions[i];
-        if (inCell(t.x, t.z)) dungeonMeshes.torchPositions.splice(i, 1);
+        if (inCell(t.x, t.z)) { t.remove?.(); dungeonMeshes.torchPositions.splice(i, 1); }
       }
     }
     spawnWallRubblePile(group, dungeonMeshes.wallTex, st.worldX, st.worldZ);
@@ -759,25 +759,84 @@ export function setWallCellStage(dungeonMeshes, dungeon, x, y, stage) {
 // Built once per theme (cheap; avoids regenerating the canvas per banner prop).
 const _bannerTexCache = new Map();
 const bannerTexture = (theme) => {
-  if (!_bannerTexCache.has(theme.name)) _bannerTexCache.set(theme.name, makeBannerTexture(theme));
+  if (!_bannerTexCache.has(theme.name)) { const t = makeBannerTexture(theme); t.userData.shared = true; _bannerTexCache.set(theme.name, t); }
   return _bannerTexCache.get(theme.name);
 };
 
 // Built once per theme; the occasional glowing floor rune reuses one texture.
 const _runeTexCache = new Map();
 const runeTexture = (theme) => {
-  if (!_runeTexCache.has(theme.name)) _runeTexCache.set(theme.name, makeRuneTexture(theme));
+  if (!_runeTexCache.has(theme.name)) { const t = makeRuneTexture(theme); t.userData.shared = true; _runeTexCache.set(theme.name, t); }
   return _runeTexCache.get(theme.name);
 };
 
 // Built once, shared by every cobweb prop (cheap; avoids a canvas per web).
 let _cobwebTex = null;
-const cobwebTexture = () => (_cobwebTex ||= makeCobwebTexture());
+const cobwebTexture = () => (_cobwebTex ||= Object.assign(makeCobwebTexture(), { userData: { shared: true } }));
 
 // Built once, shared by every flame (torch/brazier/candelabra) and used by
 // the projectile system too, so every "glow" in the game reuses one texture.
 let _glowTex = null;
-const glowTexture = () => (_glowTex ||= makeGlowTexture());
+const glowTexture = () => (_glowTex ||= Object.assign(makeGlowTexture(), { userData: { shared: true } }));
+
+// ---- Shared resource pools (TODO 998) ----
+// Materials/geometries reused across every prop and every floor. Everything
+// pooled here is flagged userData.shared so floor teardown never disposes it.
+// Verified (grep of game.js) that nothing mutates these per object: prop
+// materials are never faded/flashed, torch glow opacity is intentionally global.
+const _matPool = new Map();
+const pooledMat = (key, make) => {
+  let m = _matPool.get(key);
+  if (!m) { m = make(); m.userData.shared = true; _matPool.set(key, m); }
+  return m;
+};
+const _geoPool = new Map();
+const pooledGeo = (key, make) => {
+  let g = _geoPool.get(key);
+  if (!g) { g = make(); g.userData.shared = true; _geoPool.set(key, g); }
+  return g;
+};
+const hexKey = (c) => new THREE.Color(c).getHex();
+const basicMatNoFog = (color) => pooledMat(`basicNF:${hexKey(color)}`, () => new THREE.MeshBasicMaterial({ color, fog: false }));
+// One additive glow SpriteMaterial per (colour, opacity); every torch/brazier
+// glow of that colour shares it, so the opacity pulse is global.
+const glowSpriteMat = (color, opacity) => pooledMat(`glow:${hexKey(color)}:${opacity}`, () => new THREE.SpriteMaterial({
+  map: glowTexture(), color, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, opacity,
+}));
+// Vertex-coloured props: every part of a barrel/crate/bones/... is baked into ONE
+// geometry (colour per part in a vertex attribute) so a prop is a single draw.
+const vcFlatMat = () => pooledMat('vcFlat', () => new THREE.MeshStandardMaterial({ roughness: 1, flatShading: true, vertexColors: true }));
+const vcSmoothMat = () => pooledMat('vcSmooth', () => new THREE.MeshStandardMaterial({ roughness: 1, vertexColors: true }));
+const _mp = { m: new THREE.Matrix4(), q: new THREE.Quaternion(), e: new THREE.Euler(), p: new THREE.Vector3(), s: new THREE.Vector3(1, 1, 1) };
+function mergeParts(parts) {
+  const gs = parts.map(([geo, color, x, y, z, rx = 0, ry = 0, rz = 0]) => {
+    const g = geo.clone();
+    _mp.m.compose(_mp.p.set(x, y, z), _mp.q.setFromEuler(_mp.e.set(rx, ry, rz)), _mp.s);
+    g.applyMatrix4(_mp.m);
+    const c = new THREE.Color(color), n = g.attributes.position.count, arr = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) { arr[i * 3] = c.r; arr[i * 3 + 1] = c.g; arr[i * 3 + 2] = c.b; }
+    g.setAttribute('color', new THREE.BufferAttribute(arr, 3));
+    return g;
+  });
+  const merged = mergeGeometries(gs);
+  for (const g of gs) g.dispose();
+  return merged;
+}
+const freeze = (o) => { o.updateMatrix(); o.matrixAutoUpdate = false; return o; };
+// Many static boxes/discs as ONE InstancedMesh. items: {x,y,z,rx,ry,rz,sx,sy,sz}
+const _dummy = new THREE.Object3D();
+function instancedFrom(geo, mat, items) {
+  const im = new THREE.InstancedMesh(geo, mat, items.length);
+  items.forEach((it, i) => {
+    _dummy.position.set(it.x, it.y, it.z);
+    _dummy.rotation.set(it.rx || 0, it.ry || 0, it.rz || 0);
+    _dummy.scale.set(it.sx ?? 1, it.sy ?? 1, it.sz ?? 1);
+    _dummy.updateMatrix();
+    im.setMatrixAt(i, _dummy.matrix);
+  });
+  im.instanceMatrix.needsUpdate = true;
+  return im;
+}
 
 // Builds the gold light-puddle decal that pools on the floor around a descend
 // hatch. It is a flat additive disc whose fragment shader carves an irregular,
@@ -875,7 +934,7 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
   const floorTex = town ? makeGrassTexture() : makeFloorTexture(theme, frng());
   const wallTex = makeWallTexture(theme, frng());
   const floorAccent = town ? theme.accent : jitterAccentHue(theme.accent, frng);
-  if (!woodTex) woodTex = makeWoodTexture();
+  if (!woodTex) { woodTex = makeWoodTexture(); woodTex.userData.shared = true; }
 
   // --- Floors (instanced) ---
   const floorTiles = [];
@@ -950,19 +1009,18 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
     group.add(abyssMesh);
     // dark side walls around the pit rim for depth
     const rimMat = new THREE.MeshStandardMaterial({ color: 0x120e18, roughness: 1 });
-    const rimGeo = new THREE.BoxGeometry(TILE, 2.6, 0.12);
+    const rimGeo = pooledGeo(`box:${TILE}:2.6:0.12`, () => new THREE.BoxGeometry(TILE, 2.6, 0.12));
+    const rimItems = [];
     for (const tp of chasmT) {
       for (const [dx, dy, rot] of [[0, -1, 0], [0, 1, 0], [-1, 0, Math.PI / 2], [1, 0, Math.PI / 2]]) {
         const nt = grid[tp.y + dy]?.[tp.x + dx];
         if (nt === FLOOR || nt === BRIDGE || nt === DOOR) {
           const w = tileToWorld(tp.x, tp.y);
-          const wall = new THREE.Mesh(rimGeo, rimMat);
-          wall.position.set(w.x + dx * TILE / 2, -1.2, w.z + dy * TILE / 2);
-          wall.rotation.y = rot;
-          group.add(wall);
+          rimItems.push({ x: w.x + dx * TILE / 2, y: -1.2, z: w.z + dy * TILE / 2, ry: rot });
         }
       }
     }
+    if (rimItems.length) group.add(instancedFrom(rimGeo, rimMat, rimItems));
   }
 
   // --- Bridges: raised stone slabs with side rails, over the chasm ---
@@ -982,38 +1040,35 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
     group.add(plankMesh);
     // low rope rails along bridge edges that border a chasm
     const railMat = new THREE.MeshStandardMaterial({ color: 0x4a3826, roughness: 0.9 });
-    const railGeo = new THREE.BoxGeometry(TILE, 0.4, 0.08);
+    const railGeo = pooledGeo(`box:${TILE}:0.4:0.08`, () => new THREE.BoxGeometry(TILE, 0.4, 0.08));
+    const railItems = [];
     for (const tp of bridgeT) {
       for (const [dx, dy, rot] of [[0, -1, 0], [0, 1, 0], [-1, 0, Math.PI / 2], [1, 0, Math.PI / 2]]) {
         if (grid[tp.y + dy]?.[tp.x + dx] === CHASM) {
           const w = tileToWorld(tp.x, tp.y);
-          const rail = new THREE.Mesh(railGeo, railMat);
-          rail.position.set(w.x + dx * TILE / 2, 0.3, w.z + dy * TILE / 2);
-          rail.rotation.y = rot;
-          group.add(rail);
+          railItems.push({ x: w.x + dx * TILE / 2, y: 0.3, z: w.z + dy * TILE / 2, ry: rot });
         }
       }
     }
+    if (railItems.length) group.add(instancedFrom(railGeo, railMat, railItems));
   }
 
   // --- Broken walls: crumbled rubble piles instead of full masonry ---
   if (rubbleT.length) {
     const rubbleMat = new THREE.MeshStandardMaterial({ map: wallTex, roughness: 1 });
+    const rubbleItems = [];
     for (const tp of rubbleT) {
       const w = tileToWorld(tp.x, tp.y);
-      // a low broken stub + scattered chunks
-      const stub = new THREE.Mesh(new THREE.BoxGeometry(TILE, 0.6 + Math.random() * 0.6, TILE), rubbleMat);
-      stub.position.set(w.x, stub.geometry.parameters.height / 2, w.z);
-      stub.rotation.y = (Math.random() - 0.5) * 0.3;
-      group.add(stub);
+      // a low broken stub + scattered chunks (one unit-box InstancedMesh, scaled per piece)
+      const sh = 0.6 + Math.random() * 0.6;
+      rubbleItems.push({ x: w.x, y: sh / 2, z: w.z, ry: (Math.random() - 0.5) * 0.3, sx: TILE, sy: sh, sz: TILE });
       for (let c = 0; c < 4; c++) {
         const s = 0.18 + Math.random() * 0.24;
-        const chunk = new THREE.Mesh(new THREE.BoxGeometry(s, s * 0.7, s), rubbleMat);
-        chunk.position.set(w.x + (Math.random() - 0.5) * 1.4, s * 0.3, w.z + (Math.random() - 0.5) * 1.4);
-        chunk.rotation.set(Math.random(), Math.random(), Math.random());
-        group.add(chunk);
+        rubbleItems.push({ x: w.x + (Math.random() - 0.5) * 1.4, y: s * 0.3, z: w.z + (Math.random() - 0.5) * 1.4,
+          rx: Math.random(), ry: Math.random(), rz: Math.random(), sx: s, sy: s * 0.7, sz: s });
       }
     }
+    group.add(instancedFrom(pooledGeo('box:unit', () => new THREE.BoxGeometry(1, 1, 1)), rubbleMat, rubbleItems));
   }
 
   // --- Walls (instanced) ---
@@ -1242,29 +1297,41 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
   // dressDungeonArchitecture can swap them for a modeled torch body once its GLB
   // resolves. flame/glowSprite/the pooled light are never touched by that swap.
   if (town) {
-    const postMat = new THREE.MeshStandardMaterial({ color: 0x2a2622, roughness: 0.8 });
+    const postMat = pooledMat('lampPost', () => new THREE.MeshStandardMaterial({ color: 0x2a2622, roughness: 0.8 }));
+    const postGeo = pooledGeo('lampPost', () => new THREE.CylinderGeometry(0.05, 0.07, 2.2, 6));
+    const capGeo = pooledGeo('lampCap', () => new THREE.ConeGeometry(0.2, 0.18, 6));
+    const glassGeo = pooledGeo('lampGlass', () => new THREE.BoxGeometry(0.2, 0.26, 0.2));
+    const glassMat = pooledMat('lampGlass', () => new THREE.MeshBasicMaterial({ color: 0xffc978 }));
     for (const t of dungeon.torches) {
       const w = tileToWorld(t.fx, t.fy);
-      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 2.2, 6), postMat);
+      const post = new THREE.Mesh(postGeo, postMat);
       post.position.set(w.x, 1.1, w.z);
-      const cap = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.18, 6), postMat);
+      const cap = new THREE.Mesh(capGeo, postMat);
       cap.position.set(w.x, 2.36, w.z);
-      const glass = new THREE.Mesh(
-        new THREE.BoxGeometry(0.2, 0.26, 0.2),
-        new THREE.MeshBasicMaterial({ color: 0xffc978 })
-      );
+      const glass = new THREE.Mesh(glassGeo, glassMat);
       glass.position.set(w.x, 2.16, w.z);
+      freeze(post); freeze(cap);
       group.add(post, cap, glass);
       torchPositions.push({ x: w.x, y: 2.2, z: w.z, flame: glass });
       // lamp glass glows at night, near-dark by day (basic material, so tint it)
       townGlows.push({ mesh: glass, base: new THREE.Color(0xffc978), kind: 'basic' });
     }
   } else {
-    const sconceGeo = new THREE.CylinderGeometry(0.05, 0.08, 0.5, 6);
-    const sconceMat = new THREE.MeshStandardMaterial({ color: 0x3a2a1a, roughness: 1 });
-    const flameGeo = new THREE.SphereGeometry(0.13, 8, 6);
-    const flameMat = new THREE.MeshBasicMaterial({ color: floorAccent });
-    for (const t of dungeon.torches) {
+    const sconceGeo = pooledGeo('sconce', () => new THREE.CylinderGeometry(0.05, 0.08, 0.5, 6));
+    const sconceMat = pooledMat('sconce', () => new THREE.MeshStandardMaterial({ color: 0x3a2a1a, roughness: 1 }));
+    const flameGeo = pooledGeo('torchFlame', () => new THREE.SphereGeometry(0.13, 8, 6));
+    const flameMat = pooledMat(`torchFlame:${hexKey(floorAccent)}`, () => new THREE.MeshBasicMaterial({ color: floorAccent }));
+    const glowMat = glowSpriteMat(floorAccent, 0.6); // ONE material for every torch glow on this floor
+    // Sconces and flames are each ONE InstancedMesh for the whole floor. The flame
+    // matrix is rewritten per torch through entry.setFlameScale (entry.flame is
+    // undefined for these; game.js calls t.setFlameScale(sx, sy, sz) when present).
+    const nT = dungeon.torches.length;
+    const sconceIM = new THREE.InstancedMesh(sconceGeo, sconceMat, nT);
+    const flameIM = new THREE.InstancedMesh(flameGeo, flameMat, nT);
+    flameIM.frustumCulled = false; // flame scale changes per frame; one cheap draw
+    const _tm = new THREE.Matrix4(), _tq = new THREE.Quaternion(), _tp = new THREE.Vector3(), _ts = new THREE.Vector3();
+    const _zero = new THREE.Matrix4().makeScale(0, 0, 0);
+    dungeon.torches.forEach((t, i) => {
       // Clamp the sconce to the ROOM side of the wall face: the generator's
       // 0.6-tile offset from the floor tile put the flame center about 0.2
       // world units inside the masonry, burying sconce and flame (only the
@@ -1274,23 +1341,40 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
       const olen = Math.hypot(ox, oy);
       const k = olen > 1e-6 ? Math.min(1, 0.42 / olen) : 1;
       const w = tileToWorld(t.x + ox * k, t.y + oy * k);
-      const sconce = new THREE.Mesh(sconceGeo, sconceMat);
-      sconce.position.set(w.x, 1.6, w.z);
-      group.add(sconce);
-      sconceMeshes.push(sconce);
-      const flame = new THREE.Mesh(flameGeo, flameMat);
-      flame.position.set(w.x, 1.95, w.z);
-      group.add(flame);
+      _tm.makeTranslation(w.x, 1.6, w.z);
+      sconceIM.setMatrixAt(i, _tm);
+      _tm.makeTranslation(w.x, 1.95, w.z);
+      flameIM.setMatrixAt(i, _tm);
       // additive glow sprite behind the flame core so it blooms like a real
-      // ember instead of reading as a flat lit sphere
-      const glowSprite = new THREE.Sprite(new THREE.SpriteMaterial({
-        map: glowTexture(), color: floorAccent, blending: THREE.AdditiveBlending,
-        transparent: true, depthWrite: false, opacity: 0.6,
-      }));
+      // ember instead of reading as a flat lit sphere (shared SpriteMaterial)
+      const glowSprite = new THREE.Sprite(glowMat);
       glowSprite.scale.setScalar(0.55);
-      glowSprite.position.copy(flame.position);
+      glowSprite.position.set(w.x, 1.95, w.z);
       group.add(glowSprite);
-      torchPositions.push({ x: w.x, y: 2.0, z: w.z, flame, glow: glowSprite });
+      let gone = false;
+      torchPositions.push({
+        x: w.x, y: 2.0, z: w.z, flame: undefined, glow: glowSprite,
+        setFlameScale(sx, sy, sz) {
+          if (gone) return;
+          _tp.set(w.x, 1.95, w.z); _ts.set(sx, sy, sz); _tq.identity();
+          _tm.compose(_tp, _tq, _ts);
+          flameIM.setMatrixAt(i, _tm);
+          flameIM.instanceMatrix.needsUpdate = true;
+        },
+        // wall destroyed under this torch: hide its instances and glow
+        remove() {
+          gone = true;
+          sconceIM.setMatrixAt(i, _zero); flameIM.setMatrixAt(i, _zero);
+          sconceIM.instanceMatrix.needsUpdate = true; flameIM.instanceMatrix.needsUpdate = true;
+          glowSprite.visible = false;
+        },
+      });
+    });
+    sconceIM.instanceMatrix.needsUpdate = true;
+    flameIM.instanceMatrix.needsUpdate = true;
+    if (nT) {
+      group.add(sconceIM, flameIM);
+      sconceMeshes.push(sconceIM);
     }
   }
 
@@ -1307,7 +1391,7 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
     body.position.y = 0.28;
     const lid = new THREE.Mesh(chestLidGeo, chestMat);
     lid.position.set(0, 0.62, 0);
-    const trim = new THREE.Mesh(new THREE.BoxGeometry(0.94, 0.1, 0.64), chestTrimMat);
+    const trim = new THREE.Mesh(pooledGeo('box:0.94:0.1:0.64', () => new THREE.BoxGeometry(0.94, 0.1, 0.64)), chestTrimMat);
     trim.position.y = 0.5;
     chest.add(body, lid, trim);
     // Sit the chest on whatever height the floor under it sampled to (a dais
@@ -1321,48 +1405,41 @@ export function buildDungeonMeshes(dungeon, theme, floor = 1) {
 
   // --- Environmental variety: scuff decals, rubble piles, pit holes ---
   if (dungeon.scuffs?.length) {
-    const scuffMat = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.22, depthWrite: false });
-    for (const s of dungeon.scuffs) {
-      const w = tileToWorld(s.x, s.y);
-      const decal = new THREE.Mesh(new THREE.CircleGeometry(s.s, 10), scuffMat);
-      decal.rotation.x = -Math.PI / 2;
-      decal.rotation.z = s.r;
-      decal.scale.x = 1.6; // elongated drag/scorch mark
-      decal.position.set(w.x, 0.015, w.z);
-      group.add(decal);
-    }
+    const scuffMat = pooledMat('scuff', () => new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.22, depthWrite: false }));
+    // one InstancedMesh of a unit disc; per-decal radius via scale, 1.6x elongated drag/scorch mark
+    group.add(instancedFrom(pooledGeo('circle:unit:10', () => new THREE.CircleGeometry(1, 10)), scuffMat,
+      dungeon.scuffs.map((s) => {
+        const w = tileToWorld(s.x, s.y);
+        return { x: w.x, y: 0.015, z: w.z, rx: -Math.PI / 2, rz: s.r, sx: s.s * 1.6, sy: s.s, sz: s.s };
+      })));
   }
   if (dungeon.rubble?.length) {
-    const rubbleMat = new THREE.MeshStandardMaterial({ color: 0x55525c, roughness: 1 });
+    const rubbleMat = pooledMat('rubble55', () => new THREE.MeshStandardMaterial({ color: 0x55525c, roughness: 1 }));
+    const rockItems = [];
     for (const r of dungeon.rubble) {
       const w = tileToWorld(r.x, r.y);
       for (let i = 0; i < 3 + Math.floor(Math.random() * 3); i++) {
         const s = 0.1 + Math.random() * 0.2;
-        const rock = new THREE.Mesh(new THREE.BoxGeometry(s, s * 0.7, s), rubbleMat);
-        rock.position.set(w.x + (Math.random() - 0.5) * 1.2, s * 0.3, w.z + (Math.random() - 0.5) * 1.2);
-        rock.rotation.y = Math.random() * Math.PI;
-        group.add(rock);
+        rockItems.push({ x: w.x + (Math.random() - 0.5) * 1.2, y: s * 0.3, z: w.z + (Math.random() - 0.5) * 1.2, ry: Math.random() * Math.PI, sx: s, sy: s * 0.7, sz: s });
       }
     }
+    if (rockItems.length) group.add(instancedFrom(pooledGeo('box:unit', () => new THREE.BoxGeometry(1, 1, 1)), rubbleMat, rockItems));
   }
   if (dungeon.pits?.length) {
-    const holeMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
-    const rimMat = new THREE.MeshStandardMaterial({ color: 0x2a262f, roughness: 1 });
+    const holeMat = pooledMat('pitHole', () => new THREE.MeshBasicMaterial({ color: 0x000000 }));
+    const rimMat = pooledMat('pitRim', () => new THREE.MeshStandardMaterial({ color: 0x2a262f, roughness: 1 }));
+    const holeItems = [], stoneItems = [];
     for (const p of dungeon.pits) {
       const w = tileToWorld(p.x, p.y);
-      const hole = new THREE.Mesh(new THREE.CircleGeometry(0.85, 12), holeMat);
-      hole.rotation.x = -Math.PI / 2;
-      hole.position.set(w.x, 0.02, w.z);
-      group.add(hole);
+      holeItems.push({ x: w.x, y: 0.02, z: w.z, rx: -Math.PI / 2 });
       // jagged rim stones
       for (let i = 0; i < 7; i++) {
         const a = (i / 7) * Math.PI * 2;
-        const stone = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.1, 0.3), rimMat);
-        stone.position.set(w.x + Math.cos(a) * 0.9, 0.05, w.z + Math.sin(a) * 0.9);
-        stone.rotation.y = a + Math.random() * 0.5;
-        group.add(stone);
+        stoneItems.push({ x: w.x + Math.cos(a) * 0.9, y: 0.05, z: w.z + Math.sin(a) * 0.9, ry: a + Math.random() * 0.5 });
       }
     }
+    group.add(instancedFrom(pooledGeo('circle:0.85:12', () => new THREE.CircleGeometry(0.85, 12)), holeMat, holeItems));
+    group.add(instancedFrom(pooledGeo('box:0.22:0.1:0.3', () => new THREE.BoxGeometry(0.22, 0.1, 0.3)), rimMat, stoneItems));
   }
 
   // --- Town features: vendor stalls + dungeon portal ---
@@ -2735,10 +2812,10 @@ function buildRoomRugs(group, dungeon, theme) {
 // wall) at the far end. Columns/colonnades are just isolated WALL tiles the
 // generator carved, so they render for free through the normal wall mesh.
 function buildCathedralDressing(group, dungeon, theme, torchPositions, breakables) {
-  const woodMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.85 });
-  const benchSeatGeo = new THREE.BoxGeometry(0.9, 0.12, 0.4);
-  const benchBackGeo = new THREE.BoxGeometry(0.9, 0.5, 0.08);
-  const legGeo = new THREE.BoxGeometry(0.06, 0.28, 0.06);
+  const woodMat = pooledMat('cathWood', () => new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.85 }));
+  const benchSeatGeo = pooledGeo('box:0.9:0.12:0.4', () => new THREE.BoxGeometry(0.9, 0.12, 0.4));
+  const benchBackGeo = pooledGeo('box:0.9:0.5:0.08', () => new THREE.BoxGeometry(0.9, 0.5, 0.08));
+  const legGeo = pooledGeo('box:0.06:0.28:0.06', () => new THREE.BoxGeometry(0.06, 0.28, 0.06));
   for (const p of dungeon.pews) {
     const w = tileToWorld(p.x, p.y);
     const bench = new THREE.Group();
@@ -2761,18 +2838,17 @@ function buildCathedralDressing(group, dungeon, theme, torchPositions, breakable
   const altarTop = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.5, 0.7), daisMat);
   altarTop.position.set(altarW.x, 0.55, altarW.z);
   group.add(altarTop);
-  const flameGeo = new THREE.SphereGeometry(0.09, 8, 6);
-  const flameMat = new THREE.MeshBasicMaterial({ color: theme.accent });
+  const flameGeo = pooledGeo('altarFlame', () => new THREE.SphereGeometry(0.09, 8, 6));
+  const flameMat = pooledMat(`altarFlame:${hexKey(theme.accent)}`, () => new THREE.MeshBasicMaterial({ color: theme.accent }));
+  const holderGeo = pooledGeo('altarHolder', () => new THREE.CylinderGeometry(0.03, 0.04, 0.3, 6));
   for (const dx of [-0.45, 0.45]) {
-    const holder = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.04, 0.3, 6), daisMat);
+    const holder = new THREE.Mesh(holderGeo, daisMat);
     holder.position.set(altarW.x + dx, 0.95, altarW.z);
     group.add(holder);
     const flame = new THREE.Mesh(flameGeo, flameMat);
     flame.position.set(altarW.x + dx, 1.14, altarW.z);
     group.add(flame);
-    const flameGlow = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: glowTexture(), color: theme.accent, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, opacity: 0.6,
-    }));
+    const flameGlow = new THREE.Sprite(glowSpriteMat(theme.accent, 0.6));
     flameGlow.scale.setScalar(0.5); flameGlow.position.copy(flame.position); group.add(flameGlow);
     torchPositions.push({ x: flame.position.x, y: flame.position.y, z: flame.position.z, flame, glow: flameGlow });
   }
@@ -2854,6 +2930,7 @@ function buildDungeonProps(group, dungeon, theme, torchPositions, smokePuffs, fl
     } else {
       node.rotation.y = p.r || 0;
     }
+    freeze(node); // static prop: never moves after placement (animated flames are children and keep autoUpdate)
     group.add(node);
     // containers can be smashed by attacks that land near them
     if (kind === 'barrel' || kind === 'crate' || kind === 'pot') breakables.push({ mesh: node, x: px, z: pz, kind });
@@ -2872,8 +2949,8 @@ function buildDungeonProps(group, dungeon, theme, torchPositions, smokePuffs, fl
 //   floor like drifted webbing.
 function buildCobwebProp(grid, p, w) {
   const g = new THREE.Group();
-  const mat = new THREE.MeshBasicMaterial({ map: cobwebTexture(), transparent: true, opacity: 0.5, depthWrite: false, side: THREE.DoubleSide, fog: true });
-  const web = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 0.95), mat);
+  const mat = pooledMat('cobweb', () => new THREE.MeshBasicMaterial({ map: cobwebTexture(), transparent: true, opacity: 0.5, depthWrite: false, side: THREE.DoubleSide, fog: true }));
+  const web = new THREE.Mesh(pooledGeo('plane:0.95', () => new THREE.PlaneGeometry(0.95, 0.95)), mat);
   // Laid flat at yaw 0, the fan-center corner offsets toward (-1, -1); this
   // yaw spins that corner around to point at the chosen junction instead.
   const yawFor = (cx, cz) => (cx < 0 ? (cz < 0 ? 0 : Math.PI / 2) : (cz < 0 ? -Math.PI / 2 : Math.PI));
@@ -2898,88 +2975,88 @@ function buildCobwebProp(grid, p, w) {
     web.rotation.y = yawFor(cdx, cdz);
     web.position.set(jx - cdx * HALF, 0.04, jz - cdz * HALF);
   }
+  freeze(web);
   g.add(web);
   return g;
 }
 
 function buildProp(kind, C, torchPositions, smokePuffs, px, pz, theme) {
   const g = new THREE.Group();
-  const std = (color, rough = 1) => new THREE.MeshStandardMaterial({ color, roughness: rough, flatShading: true });
-  const glow = (color) => new THREE.MeshBasicMaterial({ color, fog: false });
+  const P = (key, make) => pooledGeo(key, make);
+  const cyl = (a, b, h, n) => P(`cyl:${a}:${b}:${h}:${n}`, () => new THREE.CylinderGeometry(a, b, h, n));
+  const box = (x, y, z) => P(`box:${x}:${y}:${z}`, () => new THREE.BoxGeometry(x, y, z));
+  const sph = (r, a, b) => P(`sph:${r}:${a}:${b}`, () => new THREE.SphereGeometry(r, a, b));
+  const cone = (r, h, n) => P(`cone:${r}:${h}:${n}`, () => new THREE.ConeGeometry(r, h, n));
+  const propMesh = (parts) => freeze(new THREE.Mesh(mergeParts(parts), vcFlatMat()));
   if (kind === 'barrel') {
-    const b = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.3, 0.9, 9), std(C.WOOD));
-    b.position.y = 0.45; g.add(b);
-    for (const y of [0.2, 0.7]) { const h = new THREE.Mesh(new THREE.TorusGeometry(0.35, 0.03, 6, 12), std(C.IRON)); h.rotation.x = Math.PI / 2; h.position.y = y; g.add(h); }
+    const parts = [[cyl(0.34, 0.3, 0.9, 9), C.WOOD, 0, 0.45, 0]];
+    for (const y of [0.2, 0.7]) parts.push([P('torus:barrel', () => new THREE.TorusGeometry(0.35, 0.03, 6, 12)), C.IRON, 0, y, 0, Math.PI / 2]);
+    g.add(propMesh(parts));
   } else if (kind === 'crate') {
-    const b = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.7, 0.7), std(C.WOOD)); b.position.y = 0.35; g.add(b);
-    const t = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.1, 0.12), std(0x3c2c1c)); t.position.y = 0.35; g.add(t);
+    g.add(propMesh([[box(0.7, 0.7, 0.7), C.WOOD, 0, 0.35, 0], [box(0.74, 0.1, 0.12), 0x3c2c1c, 0, 0.35, 0]]));
   } else if (kind === 'bones') {
-    for (let i = 0; i < 4; i++) { const bn = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.5, 5), std(C.BONE)); bn.rotation.set(Math.PI / 2, 0, Math.random() * Math.PI); bn.position.set((Math.random() - 0.5) * 0.4, 0.06, (Math.random() - 0.5) * 0.4); g.add(bn); }
-    const sk = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 6), std(C.BONE)); sk.position.set(0.15, 0.12, 0.1); g.add(sk);
+    const parts = [];
+    for (let i = 0; i < 4; i++) parts.push([cyl(0.05, 0.05, 0.5, 5), C.BONE, (Math.random() - 0.5) * 0.4, 0.06, (Math.random() - 0.5) * 0.4, Math.PI / 2, 0, Math.random() * Math.PI]);
+    parts.push([sph(0.14, 8, 6), C.BONE, 0.15, 0.12, 0.1]);
+    g.add(propMesh(parts));
   } else if (kind === 'skull') {
-    const sk = new THREE.Mesh(new THREE.SphereGeometry(0.18, 9, 7), std(C.BONE)); sk.position.y = 0.18; g.add(sk);
-    for (const dx of [-0.06, 0.06]) { const e = new THREE.Mesh(new THREE.SphereGeometry(0.04, 6, 5), std(0x101014)); e.position.set(dx, 0.19, 0.15); g.add(e); }
+    const parts = [[sph(0.18, 9, 7), C.BONE, 0, 0.18, 0]];
+    for (const dx of [-0.06, 0.06]) parts.push([sph(0.04, 6, 5), 0x101014, dx, 0.19, 0.15]);
+    g.add(propMesh(parts));
   } else if (kind === 'pot') {
-    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, 0.34, 8), std(C.TERRA)); base.position.y = 0.17; g.add(base);
-    for (let i = 0; i < 3; i++) { const sh = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.16, 0.02), std(C.TERRA)); sh.position.set((Math.random() - 0.5) * 0.6, 0.05, (Math.random() - 0.5) * 0.6); sh.rotation.set(Math.PI / 2.3, Math.random(), 0); g.add(sh); }
+    const parts = [[cyl(0.16, 0.22, 0.34, 8), C.TERRA, 0, 0.17, 0]];
+    for (let i = 0; i < 3; i++) parts.push([box(0.16, 0.16, 0.02), C.TERRA, (Math.random() - 0.5) * 0.6, 0.05, (Math.random() - 0.5) * 0.6, Math.PI / 2.3, Math.random(), 0]);
+    g.add(propMesh(parts));
   } else if (kind === 'banner') {
     // A wall tapestry: horizontal rod across the top, a double-sided cloth
     // panel carrying a real woven motif (see makeBannerTexture), and a
     // notched hem. Hangs flush against the wall — buildDungeonProps computes
     // the yaw so it always faces into the room instead of a random angle.
-    const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.92, 6), std(0x2a2a30));
-    rod.rotation.z = Math.PI / 2; rod.position.set(0, 2.12, 0); g.add(rod);
-    for (const dx of [-0.4, 0.4]) { const cap = new THREE.Mesh(new THREE.SphereGeometry(0.05, 6, 6), std(0xb8912e)); cap.position.set(dx, 2.12, 0); g.add(cap); }
-    const clothMat = new THREE.MeshStandardMaterial({ map: bannerTexture(theme), roughness: 1, side: THREE.DoubleSide });
-    const cloth = new THREE.Mesh(new THREE.PlaneGeometry(0.72, 1.5), clothMat);
-    cloth.position.set(0, 1.33, 0.02); g.add(cloth);
-    const hemMat = new THREE.MeshStandardMaterial({ color: C.accent.clone().multiplyScalar(0.5), roughness: 1 });
-    const hemL = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.28, 3), hemMat); hemL.rotation.x = Math.PI; hemL.position.set(-0.18, 0.53, 0.02); g.add(hemL);
-    const hemR = hemL.clone(); hemR.position.x = 0.18; g.add(hemR);
+    // Rod + caps are one merged mesh, hems another; the cloth keeps its textured material.
+    g.add(propMesh([[cyl(0.035, 0.035, 0.92, 6), 0x2a2a30, 0, 2.12, 0, 0, 0, Math.PI / 2],
+      [sph(0.05, 6, 6), 0xb8912e, -0.4, 2.12, 0], [sph(0.05, 6, 6), 0xb8912e, 0.4, 2.12, 0]]));
+    const clothMat = pooledMat(`banner:${theme.name}`, () => new THREE.MeshStandardMaterial({ map: bannerTexture(theme), roughness: 1, side: THREE.DoubleSide }));
+    const cloth = new THREE.Mesh(P('plane:0.72:1.5', () => new THREE.PlaneGeometry(0.72, 1.5)), clothMat);
+    cloth.position.set(0, 1.33, 0.02); g.add(freeze(cloth));
+    const hemC = C.accent.clone().multiplyScalar(0.5);
+    const hemGeo = cone(0.2, 0.28, 3);
+    g.add(freeze(new THREE.Mesh(mergeParts([[hemGeo, hemC, -0.18, 0.53, 0.02, Math.PI], [hemGeo, hemC, 0.18, 0.53, 0.02, Math.PI]]), vcSmoothMat())));
   } else if (kind === 'brazier') {
-    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 0.9, 6), std(C.IRON)); leg.position.y = 0.45; g.add(leg);
-    const bowl = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.16, 0.24, 10), std(C.IRON)); bowl.position.y = 0.95; g.add(bowl);
-    const localFlame = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.5, 8), glow(C.accent)); localFlame.position.y = 1.25; g.add(localFlame);
-    // glowing-orb bloom behind the flame core
-    const braGlow = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: glowTexture(), color: C.accent, blending: THREE.AdditiveBlending,
-      transparent: true, depthWrite: false, opacity: 0.65,
-    }));
+    g.add(propMesh([[cyl(0.05, 0.07, 0.9, 6), C.IRON, 0, 0.45, 0], [cyl(0.3, 0.16, 0.24, 10), C.IRON, 0, 0.95, 0]]));
+    const localFlame = new THREE.Mesh(cone(0.2, 0.5, 8), basicMatNoFog(C.accent)); localFlame.position.y = 1.25; g.add(localFlame);
+    // glowing-orb bloom behind the flame core (shared SpriteMaterial)
+    const braGlow = new THREE.Sprite(glowSpriteMat(C.accent, 0.65));
     braGlow.scale.setScalar(0.75); braGlow.position.copy(localFlame.position); g.add(braGlow);
     if (torchPositions) torchPositions.push({ x: px, y: 1.25, z: pz, flame: localFlame, glow: braGlow });
   } else if (kind === 'candelabra') {
-    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.06, 1.5, 6), std(C.IRON)); pole.position.y = 0.75; g.add(pole);
+    const parts = [[cyl(0.04, 0.06, 1.5, 6), C.IRON, 0, 0.75, 0]];
+    for (const dx of [-0.28, 0, 0.28]) parts.push([cyl(0.04, 0.04, 0.18, 6), 0xd8cf9a, dx, 1.5, 0]);
+    g.add(propMesh(parts));
     let lastFlame = null, lastGlow = null;
     for (const dx of [-0.28, 0, 0.28]) {
-      const c = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.18, 6), std(0xd8cf9a)); c.position.set(dx, 1.5, 0); g.add(c);
-      const fl = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.16, 6), glow(0xffd27a)); fl.position.set(dx, 1.66, 0); g.add(fl);
-      const flGlow = new THREE.Sprite(new THREE.SpriteMaterial({
-        map: glowTexture(), color: 0xffd27a, blending: THREE.AdditiveBlending,
-        transparent: true, depthWrite: false, opacity: 0.55,
-      }));
+      const fl = new THREE.Mesh(cone(0.06, 0.16, 6), basicMatNoFog(0xffd27a)); fl.position.set(dx, 1.66, 0); g.add(fl);
+      const flGlow = new THREE.Sprite(glowSpriteMat(0xffd27a, 0.55));
       flGlow.scale.setScalar(0.32); flGlow.position.copy(fl.position); g.add(flGlow);
+      if (lastFlame) freeze(lastFlame);
       lastFlame = fl; lastGlow = flGlow;
     }
     if (torchPositions) torchPositions.push({ x: px, y: 1.5, z: pz, flame: lastFlame, glow: lastGlow });
   } else if (kind === 'sarcophagus') {
-    const base = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.5, 1.9), std(C.STONE)); base.position.y = 0.25; g.add(base);
-    const lid = new THREE.Mesh(new THREE.BoxGeometry(0.98, 0.16, 2.0), std(0x6b6474)); lid.position.y = 0.56; lid.rotation.y = 0.04; g.add(lid);
-    const face = new THREE.Mesh(new THREE.CircleGeometry(0.22, 12), new THREE.MeshStandardMaterial({ color: C.accent.clone().multiplyScalar(0.5), roughness: 1 })); face.rotation.x = -Math.PI / 2; face.position.set(0, 0.65, -0.5); g.add(face);
+    g.add(propMesh([[box(0.9, 0.5, 1.9), C.STONE, 0, 0.25, 0], [box(0.98, 0.16, 2.0), 0x6b6474, 0, 0.56, 0, 0, 0.04, 0],
+      [P('circle:0.22:12', () => new THREE.CircleGeometry(0.22, 12)), C.accent.clone().multiplyScalar(0.5), 0, 0.65, -0.5, -Math.PI / 2]]));
   } else if (kind === 'thicket') {
     // A small clump of rocks tucked against the wall (the old glowing
     // toadstool prop — an orange cap on curved stems that read as a stray
     // mushroom/spider — is gone). Procedural pebbles are the fallback; the
     // modeled CC0 rock swaps in once its GLB loads, same pattern as the
-    // town's meadow rocks.
-    const rockMat = std(0x5e5a52);
-    const fallback = new THREE.Group();
+    // town's meadow rocks. The fallback is ONE merged mesh (unique geometry,
+    // disposed by swapInModel when the model replaces it).
+    const parts = [];
     for (let i = 0; i < 3; i++) {
       const s = 0.14 + Math.random() * 0.12;
-      const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(s, 0), rockMat);
-      rock.position.set((Math.random() - 0.5) * 0.5, s * 0.5, (Math.random() - 0.5) * 0.5);
-      rock.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, 0);
-      fallback.add(rock);
+      parts.push([new THREE.DodecahedronGeometry(s, 0), 0x5e5a52, (Math.random() - 0.5) * 0.5, s * 0.5, (Math.random() - 0.5) * 0.5, Math.random() * Math.PI, Math.random() * Math.PI, 0]);
     }
+    const fallback = freeze(new THREE.Mesh(mergeParts(parts), vcFlatMat()));
     g.add(fallback);
     swapInModel(g, fallback, ['rockA', 'rockB'], ([a, b]) => {
       const tpl = a || b;

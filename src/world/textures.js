@@ -191,7 +191,7 @@ function speckle(ctx, size, count, alpha) {
   }
 }
 
-export function makeFloorTexture(theme, floorSeed = 0.5) {
+function _makeFloorTexture(theme, floorSeed = 0.5) {
   const size = 256;
   const [canvas, ctx] = makeCanvas(size);
   const tiles = 4, ts = size / tiles;
@@ -266,7 +266,7 @@ export function makeFloorTexture(theme, floorSeed = 0.5) {
   return tex;
 }
 
-export function makeWallTexture(theme, floorSeed = 0.5) {
+function _makeWallTexture(theme, floorSeed = 0.5) {
   const size = 256;
   const [canvas, ctx] = makeCanvas(size);
   const wallBase = seededTint(theme.wall, floorSeed, 9); // per-floor lightness within the act
@@ -296,7 +296,7 @@ export function makeWallTexture(theme, floorSeed = 0.5) {
   return tex;
 }
 
-export function makeGrassTexture() {
+function _makeGrassTexture() {
   const size = 256;
   const [canvas, ctx] = makeCanvas(size);
   ctx.fillStyle = '#3d5a33';
@@ -615,4 +615,29 @@ export function makeExteriorSignTexture() {
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
+}
+
+// Generated-texture cache (TODO 998). The canvas floor/wall/grass textures were
+// redrawn synchronously on every floor build; the seed only nudges lightness
+// and speckle, so each (theme, kind) keeps up to two variants (seed < 0.5 or
+// >= 0.5) and revisits reuse them. Flagged userData.shared so floor teardown
+// never disposes them.
+const _texCache = new Map();
+function _cachedTex(key, make) {
+  let t = _texCache.get(key);
+  if (!t) {
+    t = make();
+    t.userData.shared = true;
+    _texCache.set(key, t);
+  }
+  return t;
+}
+export function makeFloorTexture(theme, floorSeed = 0.5) {
+  return _cachedTex(`floor:${theme.name}:${floorSeed < 0.5 ? 0 : 1}`, () => _makeFloorTexture(theme, floorSeed));
+}
+export function makeWallTexture(theme, floorSeed = 0.5) {
+  return _cachedTex(`wall:${theme.name}:${floorSeed < 0.5 ? 0 : 1}`, () => _makeWallTexture(theme, floorSeed));
+}
+export function makeGrassTexture() {
+  return _cachedTex('grass', _makeGrassTexture);
 }
