@@ -40,6 +40,7 @@ import { generateTavernInterior, buildTavernInterior, generateTavernUpstairs, bu
 import { Wanderer } from './entities/wanderer.js';
 import { perfHud } from './core/perfHud.js';
 import { installBedScene } from './bedScene.js';
+import { installDateBeats } from './dateBeats.js';
 import * as BedLines from './bedLines.js';
 import { TouchControls, isTouchDevice } from './core/touch.js';
 
@@ -846,7 +847,7 @@ export class Game {
   }
 
   teardownFloor() {
-    this._bedSceneAbort?.(); // 1037: cancel the bedroom scene
+    this._bedSceneAbort?.(); this._danceAbort?.(); this._diceAbort?.(); // 1037/1036: cancel the bedroom scene and date beats
     this.safeZone = null;
     audio.stopFireCrackle(); // hearth loop is tavern-only (717); no-op elsewhere
     if (this._tavernOutside) { this.scene.remove(this._tavernOutside); disposeDeep(this._tavernOutside); this._tavernOutside = null; this._cullTavernOutside = null; } // 852 surround
@@ -2158,6 +2159,7 @@ export class Game {
     if (!pm._knowsName && /your name|what.*call you|who are you|name, (love|hero|stranger)/i.test(pm._lastLine || '')) {
       list.unshift({ tier: 2, label: `I'm ${this.playerName()}.` });
     }
+    this._dateChoices?.(pm, list); // 1036: dice / dance dates
     return list;
   }
 
@@ -8278,6 +8280,7 @@ export class Game {
     // stairs + climb them before the upstairs transition.
     if (this._stairScene) this._updateStairScene(dt);
     if (this._bedScene) this._updateBedScene(dt); // 1037: on-screen bedroom scene
+    if (this._danceScene) this._updateDanceScene(dt); // 1036: dance beat
     if (this._downStairScene) this._updateDownStairScene(dt); // walk DOWN (928)
     if (this._descendScene) this._updateDescendScene(dt); // 972: walk down the FIRST-FLOOR flight after arriving
     if (this._cellarDescendScene) this._updateCellarDescendScene(dt); // 971: walk down INTO the cellar
@@ -9118,3 +9121,4 @@ export class Game {
 }
 
 installBedScene(Game);
+installDateBeats(Game);
