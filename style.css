@@ -1055,6 +1055,9 @@ body.touch-mode #interact-multi { bottom: 44px; }
 }
 .floater.speak-soon span:nth-child(2) { animation-delay: 0.18s; }
 .floater.speak-soon span:nth-child(3) { animation-delay: 0.36s; }
+/* Streamed reply (1032): the same pill grows into a wrapped caption as the words arrive. */
+.floater.speak-soon.streaming { max-width: 260px; white-space: normal; text-align: left; cursor: pointer; display: block; }
+.floater.speak-soon .think-text { font-size: 13px; line-height: 1.35; color: var(--parchment); }
 /* Comic speech bubble above a speaker's head (Obsidian 780): themed panel
    with a downward tail, centred on the world-projected point (JS sets
    left/top; the base .floater transform centres it). Sits ABOVE the head. */

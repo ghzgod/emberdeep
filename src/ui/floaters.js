@@ -51,8 +51,34 @@ export class Floaters {
       this._think = { el, w: 0 };
     }
     this._think.anchor = worldPos;
+    // A pill already carrying a streamed line keeps it (1032): the caption swap
+    // happens when the line is actually spoken (hideThinking), not before.
     this._think.w = this._think.el.offsetWidth; // measured once, never per frame
     this.placeThink();
+  }
+
+  // Streamed reply (1032): swap the dots for the growing line, in the same pill.
+  // onCancel (optional) makes the pill clickable to skip the wait. Does nothing
+  // when no pill is showing; hideThinking() reverts everything.
+  setThinkingText(text, onCancel) {
+    const t = this._think;
+    if (!t || !text) return;
+    if (!t.text) {
+      t.text = true;
+      t.el.classList.add('streaming');
+      t.el.innerHTML = '<div class="think-text"></div>';
+      if (onCancel) {
+        t.onCancel = onCancel;
+        t.el.style.pointerEvents = 'auto';
+        t.el.title = 'Click to skip';
+        t.el.onclick = () => t.onCancel?.();
+      }
+    }
+    const box = t.el.firstChild;
+    if (box.textContent !== text) {
+      box.textContent = text;
+      t.w = t.el.offsetWidth; // text changed: re-measure for the edge clamp
+    }
   }
 
   hideThinking() {
