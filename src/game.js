@@ -82,6 +82,7 @@ function makeGearGlow(color, size) {
 // .includes() every frame).
 const LOADOUT_SLOTS = ['weapon', 'helmet', 'chest', 'legs', 'hands', 'trinket', 'offhand'];
 const ACCOUNT_TITLE_TEXT = ACCOUNT_TITLE;
+const FROZEN_MENU_STATES = new Set(['inventory', 'paused', 'quest', 'skills', 'story', 'notices', 'chatlog']);
 const PAUSE_STATES = new Set(['dead', 'victory', 'inventory', 'paused', 'shop', 'quest', 'skills', 'story', 'notices', 'chatlog']);
 
 // Shortest-arc angle ease, frame-rate independent (1 - exp(-k*dt)); never spins
@@ -319,6 +320,14 @@ export class Game {
       }
     };
     window.addEventListener('blur', failsafeStopMovement);
+    // Window left in the background but still visible (user is in another app):
+    // frame() throttles rendering while this is set (1033).
+    this._winBlurred = !document.hasFocus();
+    window.addEventListener('blur', () => { this._winBlurred = true; });
+    window.addEventListener('focus', () => { this._winBlurred = false; });
+    // webviews that never fire focus would leave menus at the unfocused rate;
+    // any real input proves the window is being used (1033)
+    for (const ev of ['pointerdown', 'keydown', 'touchstart']) window.addEventListener(ev, () => { this._winBlurred = false; }, { capture: true, passive: true });
     document.addEventListener('visibilitychange', () => { if (document.hidden) failsafeStopMovement(); });
 
     // Flush an up-to-date save (incl. exact position) right before the page
@@ -6619,7 +6628,11 @@ export class Game {
     const FPS30 = 33;    // ~30fps idle cap
     // Only gameplay is throttled; menus/loading/title render at the smooth cap so
     // scrolling and animations there stay crisp.
-    if (this.state !== 'playing') return FPS60;
+    if (this.state !== 'playing') {
+      // frozen-world menus and the title screen show a static scene: 30fps is
+      // indistinguishable and halves their render cost (1033)
+      return this.state === 'title' || FROZEN_MENU_STATES.has(this.state) ? FPS30 : FPS60;
+    }
 
     // Any live input marks us active (checked cheaply, no new listeners).
     const i = this.input;
@@ -6780,9 +6793,13 @@ export class Game {
     //   - battery saver, any time in gameplay: render 1 frame in 2 (the
     //     mode's whole point; sim still runs every frame so nothing skips)
     // Any input/combat resets to full rate on the very next frame.
-    const skipMod = this._idleT > 12 ? 3
+    // Unfocused window (1033): the game is on screen but nobody is driving it,
+    // so while idle (or in a frozen menu) draw 1 frame in 6; the sim keeps its
+    // normal tick. Online play keeps the full rate so remote players stay smooth.
+    const bgSkip = this._winBlurred && !net.active && (this.state === 'title' || FROZEN_MENU_STATES.has(this.state) || (this.state === 'playing' && idleEligible)) ? 6 : 0;
+    const skipMod = bgSkip || (this._idleT > 12 ? 3
       : this._idleT > 3 ? 2
-        : (this.settings.batterySaver && this.state === 'playing') ? 2 : 0;
+        : (this.settings.batterySaver && this.state === 'playing') ? 2 : 0);
     if (!(skipMod && this._frameNo % skipMod !== 0)) {
       this.renderer.render(this.scene, this.camera);
     }
